@@ -1,0 +1,75 @@
+import Foundation
+import CubiqoRuntimeCore
+
+struct SmokeFailure: Error, CustomStringConvertible {
+    let description: String
+}
+func require(_ condition: Bool, _ message: String) throws {
+    if !condition { throw SmokeFailure(description: message) }
+}
+
+@main
+struct Smoke {
+    static func action(_ lease: FixtureLease, _ observation: FixtureObservation,
+                       key: String = UUID().uuidString, value: String = "synthetic",
+                       target: FixtureTarget = .note, operation: String = "set_fixture_value") -> FixtureAction {
+        FixtureAction(idempotencyKey: key, sessionID: lease.sessionID, deviceID: lease.deviceID,
+                      leaseEpoch: lease.epoch, observationID: observation.id, target: target,
+                      operation: operation, value: value, expectedValue: value,
+                      expiresAt: min(lease.expiresAt, Date().addingTimeInterval(3)))
+    }
+
+    static func main() async throws {
+        let runtime = FixtureRuntime()
+        let lease = await runtime.authorizeSyntheticFixture()
+        for i in 0..<20 {
+            let pre = try await runtime.observe()
+            let value = "synthetic-\(i)"
+            let result = await runtime.apply(action(lease, pre, value: value))
+            try require(result.status == .verified, "expected verified fixture action number \(i)")
+            let actual = try await runtime.observe()
+            try require(actual.value == value, "postcondition mismatch")
+        }
+        print("PASS: 20/20 verified in-memory fixture operations")
+        let snapshot = try await runtime.observe()
+        let denied = await runtime.apply(action(lease, snapshot,
+            target: FixtureTarget(bundleID: "other", windowID: "other", elementID: "other")))
+        try require(denied.reason == .outsideScope, "wrong target was not rejected")
+        let unsupported = await runtime.apply(action(lease, snapshot, operation: "unrecognized"))
+        try require(unsupported.reason == .unsupportedOperation, "invalid op not rejected")
+        let current = try await runtime.observe()
+        let stale = await runtime.apply(action(lease, snapshot))
+        try require(stale.reason == .staleObservation, "stale observation not rejected")
+        let first = action(lease, current, key: "smoke-idempotency")
+        let applied = await runtime.apply(first)
+        try require(applied.status == .verified, "first action failed")
+        let duplicate = await runtime.apply(first)
+        try require(duplicate.reason == .duplicate, "duplicate not rejected")
+        let latest = try await runtime.observe()
+        let repeatedKey = await runtime.apply(action(lease, latest, key: "smoke-idempotency"))
+        try require(repeatedKey.reason == .duplicate, "repeated key not rejected")
+        print("PASS: target, unsupported operation, stale observation, duplicate and idempotency-key denies")
+        let concurrentObs = try await runtime.observe()
+        async let one = runtime.apply(action(lease, concurrentObs, value: "one"))
+        async let two = runtime.apply(action(lease, concurrentObs, value: "two"))
+        let results = await [one, two]
+        try require(results.filter { $0.status == .verified }.count == 1, "writer uniqueness failed")
+        print("PASS: one concurrent writer")
+        let beforeRevoke = try await runtime.observe()
+        runtime.requestStop()
+        let stopped = await runtime.apply(action(lease, beforeRevoke))
+        try require(stopped.reason == .stopped, "synchronous stop fence did not deny")
+        print("PASS: no command after immediate fixture stop fence")
+        let conversation = ConversationFixture()
+        _ = await conversation.start(duration: .seconds(2))
+        for _ in 0..<5 {
+            let reply = await conversation.respond(to: "status?")
+            try require(reply.contains("running") && reply.contains("not AI"), "conversation lane blocked or misreported")
+        }
+        await conversation.cancel()
+        let cancelled = await conversation.status()
+        try require(cancelled == .cancelled, "task cancellation failed")
+        print("PASS: 5 independent simulated text responses while simulated task running")
+        print("RESULT: synthetic runtime smoke passed. No real screen, mic, model API or desktop actions tested.")
+    }
+}

@@ -1,0 +1,198 @@
+import SwiftUI
+import AppKit
+import Combine
+import CubiqoRuntimeCore
+
+@main
+struct CubiqoRuntimeApp: App {
+    var body: some Scene {
+        WindowGroup("Cubiqo Phase 0") {
+            RuntimeView()
+                .frame(minWidth: 550, minHeight: 600)
+        }
+    }
+}
+
+struct RuntimeView: View {
+    @StateObject private var state = DemoViewModel()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Image(systemName: "cube.fill")
+                    .font(.system(size: 40)).foregroundStyle(.red.opacity(0.75))
+                VStack(alignment: .leading) {
+                    Text("Cubiqo").font(.title.weight(.semibold))
+                    Text("Phase 0 · local synthetic fixture").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("STOP") { state.stop() }
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .buttonStyle(.borderedProminent).tint(.red)
+            }
+            Text("No model provider connected. No desktop input or recording.").font(.callout)
+            GroupBox("Conversation lane — simulated text") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(state.response).foregroundStyle(.secondary)
+                    HStack {
+                        TextField("Ask for task status", text: $state.question)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { state.ask() }
+                        Button("Ask") { state.ask() }
+                    }
+                    HStack {
+                        Button("Start simulated task") { state.startTask() }
+                        Text(state.workStatus).foregroundStyle(.secondary)
+                    }
+                }.padding(4)
+            }
+            GroupBox("Local execution — in-memory fixture only") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Fixture note: \(state.fixtureValue)")
+                    TextField("Synthetic note value", text: $state.newValue)
+                        .textFieldStyle(.roundedBorder)
+                    HStack {
+                        Button("Grant fixture lease") { state.authorize() }.disabled(state.busy)
+                        Button("Apply and verify") { state.apply() }.disabled(state.busy || !state.authorized)
+                    }
+                    Text(state.actionStatus).foregroundStyle(.secondary)
+                }.padding(4)
+            }
+            GroupBox("Read-only perception") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(state.preview.status).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Request screen permission") { state.preview.requestScreenPermission() }
+                        Button("Preview this fixture window") { state.preview.captureFixtureWindow() }
+                        Button("Clear") { state.preview.stop() }
+                    }
+                    Button("Check microphone permission") { state.preview.requestMicrophonePermission() }
+                    Text(state.preview.microphoneStatus).font(.caption).foregroundStyle(.secondary)
+                    if let image = state.preview.image {
+                        Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: 120)
+                    }
+                }.padding(4)
+            }
+            Spacer()
+        }
+        .padding(24)
+        .onDisappear { state.stop() }
+    }
+}
+
+@MainActor
+final class DemoViewModel: ObservableObject {
+    private let runtime = FixtureRuntime()
+    private let conversation = ConversationFixture()
+    private var lease: FixtureLease?
+    private var work: Task<Void, Never>?
+    private var actionWork: Task<Void, Never>?
+    private var generation: UInt64 = 0
+    let preview = PreviewController()
+    private var previewSubscription: AnyCancellable?
+
+    @Published var question = ""
+    @Published var response = "Ask a question while the simulated task runs."
+    @Published var workStatus = "idle"
+    @Published var fixtureValue = "(empty)"
+    @Published var newValue = "Meeting notes"
+    @Published var actionStatus = "No lease granted."
+    @Published var authorized = false
+    @Published var busy = false
+
+    init() {
+        previewSubscription = preview.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+    }
+
+    func ask() {
+        let question = self.question
+        let epoch = generation
+        self.question = ""
+        Task {
+            let message = await conversation.respond(to: question)
+            guard epoch == generation else { return }
+            response = message
+        }
+    }
+
+    func startTask() {
+        let epoch = generation
+        work?.cancel()
+        work = Task {
+            let initial = await conversation.start()
+            guard epoch == generation, !Task.isCancelled else { return }
+            workStatus = initial.rawValue
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard epoch == generation, !Task.isCancelled else { return }
+                let value = await conversation.status()
+                guard epoch == generation else { return }
+                workStatus = value.rawValue
+                if value != .running { break }
+            }
+        }
+    }
+
+    func authorize() {
+        guard !busy else { return }
+        busy = true
+        let epoch = generation
+        actionWork = Task {
+            let newLease = await runtime.authorizeSyntheticFixture()
+            guard epoch == generation, !Task.isCancelled else { await runtime.revoke(); return }
+            lease = newLease
+            authorized = true
+            actionStatus = "Fixture-only lease · expires in 30 seconds"
+            busy = false
+        }
+    }
+
+    func apply() {
+        guard let lease, !busy else { return }
+        busy = true
+        let value = newValue
+        let epoch = generation
+        actionWork = Task {
+            do {
+                let observation = try await runtime.observe()
+                guard epoch == generation, !Task.isCancelled else { return }
+                let request = FixtureAction(sessionID: lease.sessionID, deviceID: lease.deviceID,
+                    leaseEpoch: lease.epoch, observationID: observation.id, target: lease.target,
+                    value: value, expectedValue: value,
+                    expiresAt: min(lease.expiresAt, Date().addingTimeInterval(4)))
+                let receipt = await runtime.apply(request)
+                guard epoch == generation, !Task.isCancelled else { return }
+                actionStatus = "\(receipt.status.rawValue): \(receipt.reason.rawValue)"
+                fixtureValue = try await runtime.observe().value
+                guard epoch == generation else { return }
+                if receipt.status != .verified { authorized = false; self.lease = nil; await runtime.revoke() }
+            } catch {
+                guard epoch == generation else { return }
+                actionStatus = "Unknown fixture result."
+                authorized = false
+                self.lease = nil
+                await runtime.revoke()
+            }
+            if epoch == generation { busy = false }
+        }
+    }
+
+    func stop() {
+        runtime.requestStop()
+        generation &+= 1
+        work?.cancel()
+        actionWork?.cancel()
+        preview.stop()
+        lease = nil
+        authorized = false
+        busy = true
+        let epoch = generation
+        workStatus = "Stopped"
+        actionStatus = "Stopped · local fixture lease revoked"
+        Task {
+            await runtime.revoke()
+            await conversation.cancel()
+            if epoch == generation { busy = false }
+        }
+    }
+}

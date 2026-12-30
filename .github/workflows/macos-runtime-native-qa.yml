@@ -1,0 +1,24 @@
+name: macOS runtime Phase 0 — native fixture
+on:
+  push:
+    branches:
+      - dev/macos-runtime-phase0
+permissions:
+  contents: read
+concurrency:
+  group: native-phase0-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-fixture:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build native app
+        run: swift build --package-path apps/macos --product CubiqoRuntime
+      - name: Deterministic fixture smoke
+        run: swift run --package-path apps/macos CubiqoRuntimeSmoke
+      - name: XCTest fixture suite
+        run: swift test --package-path apps/macos
