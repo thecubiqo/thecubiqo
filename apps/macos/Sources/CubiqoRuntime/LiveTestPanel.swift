@@ -102,6 +102,9 @@ final class LiveTestPanel: NSObject, ObservableObject, WKNavigationDelegate, WKU
         message = "Live disconnected."
         onDisconnect?()
         if let web = view {
+            // The page may be stalled or about to navigate. Revoke WebKit's
+            // capture directly in addition to asking its JS to end the call.
+            web.setMicrophoneCaptureState(.none, completionHandler: nil)
             web.evaluateJavaScript("window.cubiqoStop?.()")
             web.stopLoading()
             web.uiDelegate = nil

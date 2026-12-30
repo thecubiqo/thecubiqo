@@ -1,19 +1,50 @@
-"""Offline Chromium WebRTC smoke test. No API keys, real microphone or desktop.
+"""Offline browser → real Node broker → local WebRTC peer. No keys or devices.
 
-Install with python -m pip install playwright && python -m playwright install chromium
-Run python webrtc-loopback.py [directory-containing-client.js-and-index.html].
+Use Node 22+, Python 3.10+ and Chromium with H.264 support.
+Install with python -m pip install playwright && python -m playwright install chromium.
+Run python webrtc-loopback.py [provider-probe-directory].
 CHROMIUM_PATH may point to an existing Chromium executable.
 """
 
+import json
 import os
+import select
+import socket
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-ORIGIN = "http://127.0.0.1:32198"
-TOKEN = "a" * 48
-NONCE = "loopback-only"
+# Only the external provider and Duo calls are simulated. The Node broker
+# exchanges SDP with the local answering peer through ephemeral pipes.
+BROKER = """
+import { createInterface } from 'node:readline';
+import { createProbe } from './server.mjs';
+const port = Number(process.argv[1]);
+const lines = createInterface({input:process.stdin});
+globalThis.fetch = async () => { throw Error('No external fetch allowed'); };
+const server = createProbe({
+  port, key:'local-fake-key',
+  duo:{
+    mode:'local-duo',
+    read:async () => ({source:'fixture',total:2,completed:1,active:1,waiting:0,failed:0,other:0}),
+    execute:async () => ({status:'verified',artifactVerified:true})
+  },
+  fetchImpl:async (url, options) => {
+    const {session,transport} = JSON.parse(options.body);
+    if (url !== 'https://api.openai.com/v1/live/sessions' || options.method !== 'POST' ||
+        session.model !== 'gpt-live-1.2' || session.delegation.type !== 'client' ||
+        transport.type !== 'webrtc') throw Error('Unexpected Live request');
+    const answer = new Promise(resolve => lines.once('line', resolve));
+    process.stdout.write(JSON.stringify(transport.sdp) + '\\n');
+    return Response.json({session:{id:'live_test'},transport:{type:'webrtc',sdp:JSON.parse(await answer)}},
+                         {status:201});
+  }
+});
+server.listen(port,'127.0.0.1',() => console.log('ready'));
+"""
 
 # A second real peer in the browser, with no STUN/TURN server. The return
 # audio uses a second Chromium test track. Decode video to check actual pixels.
@@ -69,45 +100,79 @@ async ({sdp, forceH264}) => {
 """
 
 
+def read_line(process):
+    if not select.select([process.stdout], [], [], 12)[0]:
+        raise TimeoutError("No reply from local broker")
+    line = process.stdout.readline()
+    if not line:
+        raise RuntimeError("Local broker stopped unexpectedly")
+    return line.strip()
+
+
 def run(browser, root, force_h264):
-    html = (root / "index.html").read_text().replace("PROBE_NONCE", NONCE)
-    html = html.replace("DUO_MODE", "Local fixture").replace("EXECUTION_MODE", "enabled")
-    page = browser.new_page(service_workers="block", permissions=["microphone"])
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    origin = f"http://127.0.0.1:{port}"
+    # Separate process per codec preserves the production one-attempt rule.
+    with subprocess.Popen(
+        ["node", "--input-type=module", "-e", BROKER, str(port)], cwd=root,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={"PATH": os.environ["PATH"]},
+    ) as process:
+        try:
+            assert read_line(process) == "ready"
+            page = browser.new_page(service_workers="block", permissions=["microphone"])
+            try:
+                exercise(page, process, origin, force_h264)
+            finally:
+                page.close()
+        finally:
+            process.terminate()
+
+
+def exercise(page, process, origin, force_h264):
     page.set_default_timeout(12_000)
     errors, calls = [], []
     page.on("pageerror", lambda err: errors.append(str(err)))
 
-    def intercept(route):
-        request = route.request
-        path = request.url.removeprefix(ORIGIN)
-        if request.method == "GET" and path == "/":
-            return route.fulfill(content_type="text/html", body=html)
-        if request.method == "GET" and path == "/client.js":
-            return route.fulfill(content_type="application/javascript", path=root / "client.js")
-        if request.method != "POST" or path not in ("/session", "/duo-status", "/duo-execute", "/stop"):
-            errors.append("Unexpected HTTP request")
-            return route.abort()
-        calls.append(path)
-        assert request.headers["x-probe-nonce"] == NONCE
-        body = request.post_data_json
-        if path == "/session":
-            assert "x-probe-session" not in request.headers
-            sdp = page.evaluate(ANSWER, {"sdp": body["sdp"], "forceH264": force_h264})
-            return route.fulfill(json={"sdp": sdp, "sessionToken": TOKEN})
-        assert request.headers["x-probe-session"] == TOKEN
-        if path == "/duo-status":
-            assert body == {"delegationId": "lookup-1"}
-            return route.fulfill(json=dict(source="fixture", total=2, completed=1, active=1,
-                                           waiting=0, failed=0, other=0))
-        if path == "/duo-execute":
-            assert body == {"confirm": "run-one-internal-fixture"}
-            return route.fulfill(json={"status": "verified", "artifactVerified": True})
-        assert body == {}
-        return route.fulfill(json={"ok": True})
+    def restrict(route):
+        if route.request.url.startswith(origin + "/"):
+            return route.continue_()
+        errors.append("Unexpected non-loopback request")
+        return route.abort()
 
-    page.route("**/*", intercept)
-    page.goto(ORIGIN)
-    evaluate, wait = page.evaluate, page.wait_for_function
+    def record(response):
+        if response.request.method == "POST":
+            calls.append((response.url.removeprefix(origin), response.status))
+
+    page.route("**/*", restrict)
+    page.on("response", record)
+    assert page.goto(origin).status == 200
+    evaluate = page.evaluate
+
+    # The broker CSP forbids eval(), including Playwright's wait_for_function.
+    # Poll via DevTools without bypassing or weakening the page's policy.
+    def wait(expression):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if evaluate(expression):
+                return
+            page.wait_for_timeout(50)
+        raise TimeoutError(f"{expression}: {page.inner_text('#status')}")
+
+    nonce = page.locator('meta[name=probe-nonce]').get_attribute("content")
+
+    def reject(token, status, error):
+        for path, body in [
+            ("/duo-status", {"delegationId": "denied"}),
+            ("/duo-execute", {"confirm": "run-one-internal-fixture"}),
+        ]:
+            response = page.request.post(origin + path, data=body, max_redirects=0, headers={
+                "Origin": origin, "X-Probe-Nonce": nonce, "X-Probe-Session": token,
+            })
+            assert response.status == status and response.json()["error"] == error
+
+    reject("0" * 48, 409, "session_inactive")
     evaluate("""() => {
         const c = document.createElement('canvas');
         const ctx = c.getContext('2d');
@@ -116,11 +181,23 @@ def run(browser, root, force_h264):
         window.frameJPEG = c.toDataURL('image/jpeg').split(',')[1];
     }""")
     assert evaluate("cubiqoLiveState() === 'idle' && !cubiqoAcceptNativeFrame(frameJPEG)")
-    page.click("#start")
+    # Keep the Playwright event loop running until it has forwarded the offer.
+    with page.expect_request(origin + "/session"):
+        page.click("#start")
+    deadline = time.monotonic() + 12
+    while not select.select([process.stdout], [], [], 0)[0]:
+        if time.monotonic() >= deadline or evaluate("cubiqoLiveState() === 'failed'"):
+            raise TimeoutError(page.inner_text("#status"))
+        page.wait_for_timeout(25)
+    offer = json.loads(read_line(process))
+    answer = evaluate(ANSWER, {"sdp": offer, "forceH264": force_h264})
+    print(json.dumps(answer), file=process.stdin, flush=True)
     wait("window.channel?.readyState === 'open' || cubiqoLiveState() === 'failed'")
     assert evaluate("cubiqoLiveState() === 'connecting' && !cubiqoAcceptNativeFrame(frameJPEG)"), page.inner_text("#status")
     evaluate("emitEvent({type:'session.started'})")
     wait("cubiqoLiveCanShare()")
+    token = evaluate("sessionToken")
+    reject("0" * 48, 403, "session_mismatch")
     wait("""async () => {
         const stats = [...(await remote.getStats()).values()];
         return ['audio','video'].every(kind => stats.some(row => row.type === 'inbound-rtp' &&
@@ -155,23 +232,38 @@ def run(browser, root, force_h264):
     wait("document.querySelector('#evidence').textContent.includes('acknowledged results: 1')")
     assert evaluate("""replies.length === 1 && replies[0].delegation_id === 'lookup-1' &&
         replies[0].content.includes('Simulated Duo fixture: total 2, completed 1, active 1')""")
-    assert calls == ["/session", "/duo-status"]
+    assert calls == [("/session", 200), ("/duo-status", 200)], calls
     page.click("#execute")
     wait("document.querySelector('#execution-status').textContent.includes('Duo verified')")
     assert page.is_disabled("#execute")
     print("PASS: one duplicate-suppressed delegation, acknowledged commentary, manual fixture execution")
-    with page.expect_request(ORIGIN + "/stop"):
+    # Measure only the synchronous local click handler. This excludes network
+    # closure, broker acknowledgement and the OS device indicator.
+    evaluate("""() => {
+        const stop = document.querySelector('#stop');
+        stop.addEventListener('click', () => { window.beforeStop = performance.now() }, {capture:true});
+        stop.addEventListener('click', () => {
+            window.stopMillis = performance.now() - window.beforeStop;
+            window.localEnded = [mic, stream].every(s => s.getTracks().every(t => t.readyState === 'ended'));
+        });
+    }""")
+    with page.expect_response(origin + "/stop") as response:
         page.click("#stop")
+    # Keepalive fetches need not expose their bodies to DevTools. Verify the
+    # server status here and test the saved session token again below.
+    assert response.value.status == 200
+    assert evaluate("window.localEnded === true")
+    print(f"PASS: tracks ended synchronously in {evaluate('window.stopMillis'):.2f} ms")
     assert evaluate("""cubiqoLiveState() === 'stopped' && !cubiqoAcceptNativeFrame(frameJPEG) &&
         [mic,stream].every(s=>s.getTracks().every(t=>t.readyState==='ended')) &&
         document.querySelector('#audio').srcObject === null""")
     evaluate("cubiqoStop()")
     wait("pc.connectionState === 'closed' && document.querySelector('#finalization').textContent.includes('confirmed session closure')")
     assert evaluate("replies.filter(r=>r.type === 'session.close').length === 1")
-    assert calls == ["/session", "/duo-status", "/duo-execute", "/stop"]
+    reject(token, 409, "session_inactive")
+    assert calls == [(path, 200) for path in ("/session", "/duo-status", "/duo-execute", "/stop")], calls
     assert not errors, errors
-    print("PASS: STOP ended local tracks, closed once with confirmation and requested session revocation")
-    page.close()
+    print("PASS: four broker HTTP 200s, inactive/mismatched session denied, STOP closed and revoked")
 
 
 if __name__ == "__main__":
@@ -186,7 +278,7 @@ if __name__ == "__main__":
                   "--disable-background-networking", "--mute-audio"],
         )
         try:
-            print("Testing Chromium", chromium.version, "with synthetic media and simulated endpoints")
+            print("Testing Chromium", chromium.version, "with real broker, fake media and local peers")
             run(chromium, target, force_h264=False)
             run(chromium, target, force_h264=True)
         finally:

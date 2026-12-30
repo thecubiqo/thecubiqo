@@ -32,6 +32,8 @@ jobs:
       - name: Build without production secrets
         if: always() && !cancelled()
         run: npm run build
+      - name: Verify both native Duo endpoints are disabled in a production build
+        run: node apps/macos/Support/test-production-gates.mjs
   media-and-duo:
     runs-on: ubuntu-latest
     timeout-minutes: 10

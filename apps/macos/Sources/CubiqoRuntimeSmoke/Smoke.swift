@@ -84,10 +84,12 @@ struct Smoke {
         try require(unchanged.value == slowObs.value, "expired write changed the fixture")
         print("PASS: preflight expiry denied before mutation")
         let beforeRevoke = try await runtime.observe()
+        let stopBegin = ContinuousClock.now
         runtime.requestStop()
+        let stoppedAfter = stopBegin.duration(to: .now)
         let stopped = await runtime.apply(action(lease, beforeRevoke))
         try require(stopped.reason == .stopped, "synchronous stop fence did not deny")
-        print("PASS: no command after immediate fixture stop fence")
+        print("PASS: no command after immediate fixture stop fence (local requestStop took \(stoppedAfter))")
         let conversation = ConversationFixture()
         _ = await conversation.start(duration: .seconds(2))
         for _ in 0..<5 {

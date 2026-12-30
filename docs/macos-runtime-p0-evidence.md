@@ -1,4 +1,25 @@
-# macOS Runtime P0 — evidence checkpoint
+# macOS runtime P0 • retest on 2026-12-30
+
+**Decision — keep P0 open.** Development branch only. The chronological notes below describe older builds. This section supersedes those results for the checks repeated here.
+
+| Area | What was observed | Evidence boundary |
+|---|---|---|
+| Native build | Apple Silicon Mac, macOS 26.7.2, Swift 6.3.3. Bundle compiled, plist lint and ad hoc signature verification passed. Native smoke verified 20/20 in-memory operations, expiry during slow preflight, replay, stop, concurrency and five simulated follow-ups. | No arbitrary OS actions or voice conversation in this test. |
+| Microphone | Three 15-second local trials via LaunchServices received 752, 750 and 751 valid buffers. All finished with both capture flags false. | Counter only. No recording, audio quality or transcription claim. |
+| Screen | The OS reported screen authorization false for all three trials. Combined result BLOCKED each time. | No physical screen frames or visual comprehension score. No permission or privacy setting changed by the test runner. |
+| WebKit | Local QA bundle loaded the real page using a nonpersistent web view, checked idle sharing rejection, a live canvas track, an audio/video/data SDP offer with H.264 and STOP. | No hardware in this check, no provider session. |
+| WebRTC | Chromium local peers passed with default VP8 and forced H.264. Decoded red → green JPEG → red fallback. Mic mute, nonzero two-way audio and outgoing video, duplicate status suppression and acknowledgment passed. The real broker accepted the four valid POSTs and refused both Duo endpoints before session, with wrong token and after STOP. | Generated microphone audio and frames, simulated provider and Duo. The receiver saw the changed frame after adding a 2 Hz refresh. |
+| STOP | A sample local Swift stop fence took 0.792 μs. One instrumented browser run observed ended tracks by the end of the synchronous click handler at 58.6 ms (VP8) and 3.9 ms (H.264). | Individual observations only. Excludes hardware shutdown, network confirmation, provider billing and cancellation of admitted backend work. |
+| Duo | 18 Node tests passed on Mac, including six handler checks. Duplicate requests admitted one execution. Ownership, scope, budget, persistent attempt marker, cost and artifact/task readback checked with fakes. | Real auth, isolated DB, executor, audit persistence and provider costs remain unverified. |
+| CI | [Web suite and media job](https://github.com/thecubiqo/thecubiqo/actions/runs/52780714140) passed for 48e041d. [Portable Swift tests and smoke](https://github.com/thecubiqo/thecubiqo/actions/runs/52780714143) passed for that revision. | Full Xcode job queued at checkpoint. Local Command Line Tools lack XCTest. See issue #232 for later runs. |
+
+Reproduce with the [Mac guide](../apps/macos/README.md) and [provider guide](../apps/macos/provider-probe/README.md). Hardware runs used the stable signed 48e041d development bundle. Follow-up source adds direct WebKit microphone revocation and explicit application exit after a cancelled permission wait. Those changes compiled on the Mac. The web suite now also starts the production build on loopback to verify disabled test routes.
+
+**Remaining acceptance checks** include screen permission and frame counts, 10 provider connections, 15/20 visual identifications, five actual spoken follow-ups during execution, real isolated Duo persistence, and independently verified AX operations. No user media or credentials are attached. No release or production change is implied.
+
+---
+
+# Original evidence checkpoint
 
 Date: 2026-12-30. Scope: isolated development branch, synthetic fixture only.
 

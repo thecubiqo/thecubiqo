@@ -1,44 +1,46 @@
-# GPT-Live P0 provider feasibility probe (not the native runtime)
+# Cubiqo Live and Duo test bridge
 
-This isolated localhost harness validates the documented WebRTC exchange for GPT-Live-1.2 using an explicitly started microphone stream and synthetic canvas video, plus a delayed read-only Duo client-delegation result. It is not a native WebRTC adapter, selected-window screen capture, actual Duo delegation, authenticated device service, or desktop action driver. The provider test is **not yet run**.
+This branch uses a SwiftUI host, a nonpersistent WebKit panel, a loopback Node broker and a WebRTC connection. Live opens only after an explicit click. The default Duo data is simulated. Keep the broker on a trusted development machine, never expose the port, and do not use production data or credentials.
 
-## Run on an authorized test device
-1. Use a dedicated OpenAI project with access to GPT-Live and a deliberately limited test budget. Set the environment variable `CUBIQO_LIVE_TEST_KEY` securely in the local shell; never paste a key into chat or commit it.
-2. Run `node apps/macos/provider-probe/server.mjs` (Node 22+). Visit http://127.0.0.1:8765 in a current browser. The key stays server-side; do not expose the localhost port.
-3. Read the disclosure, then manually start the mic + synthetic card session. Speak only fictional test phrases. Verify the status changes when a real session.started arrives; ask for the color and number, change the card and ask again. Say "Check test Duo project status", ask a short follow-up during the fixed delay, and observe the commentary acknowledgment and audio separately.
-4. Stop; verify the microphone indicator stops and audio disconnects. Stop is local and immediate for the browser, but provider teardown and billing must be verified separately. The page has a local 60-second timer, one billable attempt per server process, and no automatic retry. A timed-out request could still have created a provider session. Do not assume a hard provider budget cap.
-5. For QA-03/04/05, record anonymized session success/failure counters, actual answers to the fixture questions, manual test conditions, and timings. Restart manually for each approved session. The single-run harness is not proof of the full 10-session or 20-fixture acceptance targets.
-6. No raw audio, video, SDP, provider IDs or transcript content is saved by the harness. Provider-side handling follows your project settings and terms. This probe must not accept private information or real screen content.
+## Offline regression
 
-## Automated checks (no provider activity)
-`node --test apps/macos/provider-probe/probe.test.mjs`: mock fetch, request shape, strict origin and nonce, one-attempt policy, bounded request and sanitized failure. Actual WebRTC negotiation, media playback, delegation receipt and billing are unverified until the manual test is performed.
+From the repository root, use Node 22+, Python 3.10+ with Playwright, and an H.264-capable Chrome or Chromium.
 
-Official references, checked 2026-12-30:
-- https://developers.openai.com/api/docs/models/gpt-live-1.2
-- https://developers.openai.com/api/reference/resources/live/methods/create/
-- https://developers.openai.com/api/docs/guides/voice-webrtc
-- https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client
+```sh
+node --test apps/macos/provider-probe/*.test.mjs
+CHROMIUM_PATH="$(command -v google-chrome)" python3 apps/macos/provider-probe/webrtc-loopback.py
+sh apps/macos/Support/test-webkit.sh
+```
 
+The browser test exchanges actual media between local peers, including forced H.264, using synthetic microphone audio and generated frames. It checks decoded color transitions, byte counters, duplicate suppression, acknowledgment, execution confirmation and STOP. External services are simulated. The WebKit check requires macOS and tests page loading, media API availability, the local offer and STOP without using any device.
 
-## Optional isolated Duo integration
+## One billable Live trial
 
-By default every delegation reads a labeled synthetic fixture. To test actual Duo state, run a **local dev instance on 127.0.0.1:3000** connected only to a dedicated test Supabase environment with synthetic data. The branch-only endpoint `GET /api/duo/runtime-status?project_id=...` is disabled unless that local Next process has `CUBIQO_NATIVE_DUO_TEST_ENABLED=true`. It uses existing bearer auth, explicit project+user ownership, and read-only aggregate status queries, returning only counts. Do not set this flag in production.
+1. In a private development shell configure `CUBIQO_LIVE_TEST_KEY` for an approved OpenAI test project with GPT-Live access. Do not commit keys, paste them into chat, or put them in the browser. Run `node apps/macos/provider-probe/server.mjs`.
+2. Open the [development bundle](../README.md) and choose **Open local Live test**, or use http://127.0.0.1:8765/ for a browser-only trial. Confirm the data mode. Click **Start mic + test card session** and allow the microphone. This sends microphone audio and the generated test card. The camera stays off.
+3. Wait for the provider's session start event. Verify nonzero audio sent and received, audible speech and changing video counters. Ask for the card's color and number. Change the card and ask again. In the native app with Screen Recording permission, select **Share test window for 15s** and check whether Live recognizes both A and B. Confirm return to the generated card. Frame counts alone cannot verify interpretation.
+4. Say “Check test Duo project status” and ask a short follow-up during the lookup. Compare the answer with the known fixture or disposable project and check the acknowledgment count. The only automatic delegation is an aggregate, read-only status request. Task execution requires a separate click.
+5. Stop and verify that the device indicators turn off. Distinguish a confirmed provider close from local shutdown. The broker admits one offer per process, up to 20 unique status lookups, and one fixture execution. The browser has a 60-second local cutoff. No automatic broker retry. A timed-out request can still incur charges. Stop the broker after the trial.
 
-Configure the probe server with a test user's valid session token (not a service-role key) in `CUBIQO_DUO_TEST_ACCESS_TOKEN` and selected test project UUID in `CUBIQO_DUO_TEST_PROJECT_ID`. No project URL or user identity is supplied by the model. Both variables are required for that mode. Verify the page disclosure before the actual trial: only aggregate task counts from the authorized local test project are shared with GPT-Live, only after a status delegation. The configured reader calls a fixed loopback address, no redirect, no production host; errors are sanitized and no mutable actions are supported. Delegation IDs are deduplicated and limited to 20 per accepted session. Stop aborts browser requests and ignores pending results. The server read may have already finished; it cannot mutate state.
+The server binds requests to a page nonce and an expiring per-offer token. These protect against other browser origins and stale sessions. A process on the same machine can impersonate a loopback server. This setup does not implement trusted device pairing. The harness saves no recordings, credentials, SDP or transcripts. Provider retention and charges depend on the project.
 
-No credentials, private titles/goals, artifacts, transcript contents or IDs are returned in status data. **Do not use a production project or paste test secrets into chat.** Actual database, real provider and real WebKit trial are not yet tested.
+## Isolated Duo integration
 
-The automated suite now covers five tests: provider request shape, origin/nonce and no retry, failure sanitization, Duo reader mode/fixed URL/minimal data, delegation order and dedupe, and database query ownership/partial result denial via mock query client.
+Use a disposable, migrated Supabase test database, a separate authenticated test user and a local Next development server bound to 127.0.0.1:3000. Disable all other workers, cron jobs and connected accounts. Verify the configured database is disposable. Neither the URL allowlist nor an environment variable proves that by itself.
 
+| Process | Required settings |
+|---|---|
+| Next development server | Test Supabase URL and admin credentials as required by the existing app, `CUBIQO_NATIVE_DUO_TEST_ENABLED=true`, `CUBIQO_DUO_TEST_PROJECT_ID`. Non-loopback databases require an exact HTTPS origin in `CUBIQO_DUO_TEST_SUPABASE_ORIGIN`. |
+| Probe server | Live test key, same `CUBIQO_DUO_TEST_PROJECT_ID` and `CUBIQO_DUO_TEST_ACCESS_TOKEN` for the test user. Never give the probe a database admin key. |
+| Optional manual execution | Set `CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED=true` in both processes. Next also needs the fixture UUID in `CUBIQO_DUO_TEST_TASK_ID` and a scoped test `ANTHROPIC_API_KEY` for the existing Duo executor. |
 
-## Native visual fixture and one internal Duo task (optional)
+The status route returns counts for the configured project after ownership checks. It never returns titles, IDs or artifacts. Without project and token the probe labels its results as simulated. Production builds reject both routes.
 
-Run the local test server as previously described with a scoped GPT-Live key. In the native app's Live panel, manually start the session, then select **Share 15s synthetic window to Live** in the main app. It captures only a dedicated synthetic NSWindow, never arbitrary desktop content. Verify the provider can read the changing fixture A/B. The source falls back to generated canvas on stop; closing the panel disconnects. Real entitlement, native screen permission, provider visual interpretation and audio latency have not been verified.
+For execution, create only this synthetic fixture with the disposable user's IDs, valid trace UUIDs, timestamps, required domain, and no other tasks, edges, jobs, approvals, connectors or artifacts.
 
-For the internal task trial, use a separate disposable **development** Next/Supabase instance with no other workers, cron or connected accounts, a scoped test Anthropic executor key, and test-user access. Set both CUBIQO_NATIVE_DUO_TEST_ENABLED and CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED to true in the local Next dev process; set CUBIQO_DUO_TEST_PROJECT_ID, CUBIQO_DUO_TEST_TASK_ID to the fixed fixture UUIDs there. Configure the loopback probe with that test project UUID, user access token, and CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED=true. No production deployment; the execution route refuses non-development environments.
+- Project title `CUBIQO NATIVE RUNTIME FIXTURE`, goal `Create one synthetic internal note.`, status `working`, metadata flag `native_runtime_fixture=true`, budget £0.05–£0.10 and at least £0.05 remaining.
+- Task title `CUBIQO NATIVE FIXTURE NOTE`, description `Write exactly two lines: Cubiqo fixture one. Cubiqo fixture two.`, status `ready`, low risk, no approval required, no dependencies, only API routing or unset, same metadata flag and no prior attempt marker.
+- Click **Run one internal Duo fixture task** once. The backend conditionally claims that task, runs the internal deliverable executor, checks the exact two lines and reads back project cost, artifact and task status. The project cost is the app's estimate. The test does not certify provider invoices, durable audit logs, or a hard spend cap. Confirm those separately.
+- An admitted execution can continue after disconnect. A transport error, partial write or changed claim yields an unverified outcome. Inspect the test board, artifacts, cost and logs before considering another trial. Never clear the attempt marker to force a retry.
 
-Fixture contract (create only after approving isolated test data):
-- Project title: CUBIQO NATIVE RUNTIME FIXTURE; goal: Create one synthetic internal note.; description empty/absent; metadata.native_runtime_fixture=true; status working/active; budget 0.05–0.10 GBP and sufficient remaining budget, exactly one task.
-- Task title: CUBIQO NATIVE FIXTURE NOTE; description: Write exactly two lines: Cubiqo fixture one. Cubiqo fixture two.; metadata.native_runtime_fixture=true; ready, low risk, approval_required=false, no connector, no dependency edges, queue jobs, approvals or prior artifacts. Only this fixed internal task may run.
-- Click the enabled internal task button once while Live is active. The proxy does not accept arbitrary text, task identifiers or automatic model-triggered execution. The dedicated backend makes a conditional ready→running claim, calls existing Duo internal deliverable executor, requires the exact two-line output, persists and independently reads back the artifact, and only then marks completed. Ask Live for status while work runs; no generated completion claim. An admitted server task may continue after Live disconnect; inspect the test board on unknown; no blind retry. The general worker, approval routes and external connector actions remain disconnected.
-- No real task, provider key or test DB was available during development. Tests use fake transport, fake database query client, fixture policy and mocked dispatch. Actual database, cost/ledger and artifact persistence still require the authorized isolated trial.
+Official references include the [model](https://developers.openai.com/api/docs/models/gpt-live-1.2), [Live sessions](https://developers.openai.com/api/reference/resources/live/methods/create/), [WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc) and [client delegation](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client).
