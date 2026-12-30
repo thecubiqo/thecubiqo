@@ -105,3 +105,33 @@ It does not complete the task or update the project's usage/cost.
 If the outcome is unknown, inspect the task before further action.
 The normal planning and approval gates and production behavior remain
 unchanged. Production rejects all native test routes.
+
+### Private interactive credential setup
+
+On your own Mac, from the clean development checkout, open Terminal and run:
+
+```sh
+bash apps/macos/provider-probe/launch-private.sh research
+```
+
+Enter both scoped test keys at the hidden prompts. The launcher never echoes
+them, writes a credential file, includes them in arguments or contacts an
+OpenAI endpoint during preflight. Keys exist in the broker's process environment
+until exit; another process running as the same user may be able to inspect it.
+Do not use a shared or recorded terminal. The script refuses noninteractive
+input and production mode. It never starts a Live session automatically.
+
+For the optional Duo publication trial, first start the separately configured
+isolated Next test server as described above. Then run:
+
+```sh
+bash apps/macos/provider-probe/launch-private.sh duo-research
+```
+
+The launcher prompts for the fixed project/task IDs and test user access token.
+Preflight performs only an authenticated, read-only request to the fixed
+loopback Duo status endpoint; only a single unfinished task passes the
+aggregate check. It does not prove the exact task matches or the database
+is isolated. The server enforces its existing publication gates when you
+explicitly approve a report. No automatic posting or provider call occurs
+until you start a Live trial. STOP and Control-C after the trial.
