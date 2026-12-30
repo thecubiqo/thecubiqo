@@ -63,3 +63,13 @@ Manual acceptance:
 Compile only: no real capture, permission change or actual frames tested. Full native WebRTC and selected-screen provider transmission remain unimplemented.
 
 Apple reference: https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos
+
+
+## Native microphone buffer proof and embedded Live test
+
+- `Run 15s local mic proof` needs the app's explicit microphone grant, checks permission separately and runs a real AVCaptureSession audio-data output on a serial worker. The sink only observes buffer counts (never samples) with a local consumer stop fence and 15-second cutoff once started. It does not save, play back, transcribe or upload audio. The OS session is stopped asynchronously, so verify the OS mic indicator. No concurrent local mic and embedded test panel are allowed through this UI.
+- For live test, start the isolated provider-probe server with a dedicated test key, then choose `Open local Live test`. The nonpersistent WKWebView only loads the fixed loopback page, allows an explicit microphone prompt for that main frame, denies camera capture, restricts navigation and has no native JS bridge. It uses WebKit WebRTC, NOT a standalone native WebRTC SDK. The page has manual start, fixed synthetic canvas video, provider-side audio playback and bounded client delegation. Global STOP, panel disconnect and closing unload the test page. This is not connected to the native ScreenCaptureKit stream.
+- Follow the provider-probe README to enable an optional authorized local Duo test project read-only aggregate status check. The existing Duo write/execute routes cannot be invoked from this bridge. No arbitrary URLs, task titles, transcripts or credentials are forwarded through Duo.
+- Manual acceptance: test local microphone denied, granted, actual count, stop, 15-second cutoff and OS indicator; then run 10 approved provider trials, test live voice, synthetic visual and result acknowledgments, and compare Duo counts against the test board. Real GUI/permission/media/entitlement and database tests remain not run. WebKit API availability at build time is not proof that actual WebRTC media works.
+
+Apple API reference: https://developer.apple.com/documentation/webkit/wkuidelegate/webview(_:requestmediacapturepermissionfor:initiatedbyframe:type:decisionhandler:)

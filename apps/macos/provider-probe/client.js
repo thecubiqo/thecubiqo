@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 let pc, events, mic, stream, timer, generation=0, stopped=false, count=0, delegations=0, acks=0, card=0;
 const sent=new Set(), seen=new Set(), pending=new Set();
+const abort = new AbortController();
 const ctx=$('card').getContext('2d');
 function paint() {
   ctx.fillStyle=card%2?'#204e7e':'#862b39'; ctx.fillRect(0,0,640,360);
@@ -10,7 +11,7 @@ function paint() {
 }
 paint();
 function stop(message='Stopped locally') {
-  generation++; stopped=true; clearTimeout(timer); for(const t of pending)clearTimeout(t); pending.clear();
+  generation++; stopped=true; abort.abort(); clearTimeout(timer); for(const t of pending)clearTimeout(t); pending.clear();
   events?.close(); pc?.close(); [mic,stream].forEach(s=>s?.getTracks().forEach(t=>t.stop()));
   $('audio').pause(); $('audio').srcObject=null; $('start').disabled=true; $('stop').disabled=true; $('change').disabled=true;
   $('status').textContent=message;
@@ -45,9 +46,19 @@ $('start').onclick=async()=>{
       if(event.type==='session.started'){ready=true;$('status').textContent='Provider session started — now speak a synthetic test phrase';$('change').disabled=false;}
       if(ready&&event.type==='session.delegation.created'&&event.delegation?.target==='client'&&typeof event.delegation.id==='string'&&!seen.has(event.delegation.id)&&seen.size<20){
         seen.add(event.delegation.id);delegations++;
-        const task=setTimeout(()=>{pending.delete(task);if(stopped||g!==generation||events.readyState!=='open')return;
+        const task=setTimeout(async()=>{pending.delete(task);if(stopped||g!==generation||events.readyState!=='open')return;
+          let content='Duo status unavailable. No desktop or external action was performed.';
+          try {
+            const r=await fetch('/duo-status',{method:'POST',headers:{'Content-Type':'application/json','X-Probe-Nonce':document.querySelector('meta[name=probe-nonce]').content},body:JSON.stringify({delegationId:event.delegation.id}),signal:abort.signal});
+            if(r.ok){const d=await r.json();const keys=['total','completed','active','waiting','failed','other'];
+              if(['duo','fixture'].includes(d.source)&&keys.every(k=>Number.isSafeInteger(d[k])&&d[k]>=0&&d[k]<=1000)&&d.total===keys.slice(1).reduce((s,k)=>s+d[k],0)){
+                content=(d.source==='duo'?'Authorized local Duo test project':'Simulated Duo fixture')+': '+keys.map(k=>k+' '+d[k]).join(', ')+'. Read only; no desktop or external action was performed.';
+              }
+            }
+          }catch{}
+          if(stopped||g!==generation||events.readyState!=='open')return;
           const id=crypto.randomUUID();sent.add(id);
-          events.send(JSON.stringify({type:'session.commentary.append',event_id:id,delegation_id:event.delegation.id,content:'Synthetic status check returned the fixed value READY. No desktop or external action was performed.'}));
+          events.send(JSON.stringify({type:'session.commentary.append',event_id:id,delegation_id:event.delegation.id,content}));
         },1500);pending.add(task);
       }
       if(event.type==='session.commentary.appended'&&sent.delete(event.client_event_id))acks++;
@@ -57,7 +68,7 @@ $('start').onclick=async()=>{
     await pc.setLocalDescription(await pc.createOffer()); await waitIce(pc);
     if(stopped||g!==generation)return;
     $('status').textContent='Exchanging offer with provider';
-    const result=await fetch('/session',{method:'POST',headers:{'Content-Type':'application/json','X-Probe-Nonce':document.querySelector('meta[name=probe-nonce]').content},body:JSON.stringify({sdp:pc.localDescription.sdp})});
+    const result=await fetch('/session',{method:'POST',headers:{'Content-Type':'application/json','X-Probe-Nonce':document.querySelector('meta[name=probe-nonce]').content},body:JSON.stringify({sdp:pc.localDescription.sdp}),signal:abort.signal});
     if(stopped||g!==generation)return;
     const answer=await result.json();if(!result.ok){stop('Session request failed: '+(answer.providerStatus||answer.error||result.status));return;}
     await pc.setRemoteDescription({type:'answer',sdp:answer.sdp});

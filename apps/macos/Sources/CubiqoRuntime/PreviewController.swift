@@ -27,7 +27,7 @@ final class PreviewController: ObservableObject {
         Task {
             let allowed = await AVCaptureDevice.requestAccess(for: .audio)
             microphoneStatus = allowed
-                ? "Microphone permission granted; no audio capture implemented."
+                ? "Microphone permission granted; no capture started by this permission check."
                 : "Microphone permission denied; no audio capture."
         }
     }

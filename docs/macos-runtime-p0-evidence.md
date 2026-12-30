@@ -33,3 +33,12 @@ No software was installed or launched and no OS media permissions were modified.
 
 - Added a manual own-window ScreenCaptureKit video stream diagnostic: 5fps configured maximum, 15-second local cutoff, count complete frames without storing pixels/buffers or recording/transmission; no system audio. Synchronous consumer stop fence and uncertain-shutdown lockout.
 - On the connected Mac, compiled native executable twice (including fail-closed lockout revision); in-memory smoke and bundle plist passed after each. No app launch, actual media capture, permission requests/grants, real stream frame count or provider requests. This demonstrates SDK/build feasibility only; QA-02/04 still need actual consented real-device/provider trials.
+
+
+## Microphone, Live transport and read-only Duo integration
+
+- Previous stream commit passed full native and web CI: https://github.com/thecubiqo/thecubiqo/actions/runs/52765707129 and https://github.com/thecubiqo/thecubiqo/actions/runs/52765707113.
+- Added native AVCaptureSession microphone output/counter and scoped nonpersistent WKWebView Live WebRTC test panel. Explicit local permission and manual start; no standalone native WebRTC SDK or actual screen track. Own local mic proof never saves or uploads buffers; Live test sends mic and synthetic canvas to provider only when manually started.
+- Added disabled-by-default authenticated Duo status endpoint and server-side fixed localhost reader, synthetic default, explicit test project scope, read-only numeric aggregates, strict status response validation and delegation dedupe. No agent task mutation, persistent task execution or external actions.
+- Connected Mac: native executable compiled, smoke suite and app bundle passed after both initial implementation and follow-up panel/permission isolation revision. Node probe/bridge/query tests passed 5/5 with mocked upstream and mocked database query client. Browser JS syntax check passed.
+- Actual GUI launch, mic permission/capture, WebRTC session, audio playback, authenticated test database, device identity and agent task execution not run. Real provider and real Duo integration acceptance is blocked pending approved test project entitlement, test-user access and user media consent. Native full-duplex and selected-screen video remain unverified. No production or main changes.

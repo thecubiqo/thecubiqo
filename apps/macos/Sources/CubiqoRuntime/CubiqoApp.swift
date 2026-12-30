@@ -8,7 +8,7 @@ struct CubiqoRuntimeApp: App {
     var body: some Scene {
         WindowGroup("Cubiqo Phase 0") {
             RuntimeView()
-                .frame(minWidth: 550, minHeight: 800)
+                .frame(minWidth: 550, minHeight: 650)
         }
     }
 }
@@ -17,6 +17,7 @@ struct RuntimeView: View {
     @StateObject private var state = DemoViewModel()
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
                 Image(systemName: "cube.fill")
@@ -30,7 +31,13 @@ struct RuntimeView: View {
                     .keyboardShortcut(.escape, modifiers: [])
                     .buttonStyle(.borderedProminent).tint(.red)
             }
-            Text("No model provider connected. No external desktop input or recording.").font(.callout)
+            Text("Local diagnostics only. Live test connection is separate and explicitly started.").font(.callout)
+            GroupBox("GPT-Live test transport") {
+                HStack {
+                    Button("Open local Live test") { state.livePanel.open() }.disabled(state.micProof.running || state.livePanel.active)
+                    Button("Disconnect Live test") { state.livePanel.close() }
+                }.padding(4)
+            }
             GroupBox("Conversation lane — simulated text") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(state.response).foregroundStyle(.secondary)
@@ -81,6 +88,11 @@ struct RuntimeView: View {
                     Text(state.streamProof.status).font(.caption).foregroundStyle(.secondary)
                     Button("Check microphone permission") { state.preview.requestMicrophonePermission() }
                     Text(state.preview.microphoneStatus).font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Run 15s local mic proof") { state.micProof.start() }.disabled(state.micProof.running || state.livePanel.active)
+                        Button("Stop mic") { state.micProof.stop() }.disabled(!state.micProof.running)
+                    }
+                    Text(state.micProof.status).font(.caption).foregroundStyle(.secondary)
                     if let image = state.preview.image {
                         Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: 120)
                     }
@@ -89,6 +101,7 @@ struct RuntimeView: View {
             Spacer()
         }
         .padding(24)
+        }
         .onDisappear { state.stop() }
     }
 }
@@ -104,6 +117,10 @@ final class DemoViewModel: ObservableObject {
     let preview = PreviewController()
     let axTrial = AXTrialController()
     let streamProof = LocalStreamProof()
+    let micProof = LocalMicProof()
+    let livePanel = LiveTestPanel()
+    private var micSubscription: AnyCancellable?
+    private var liveSubscription: AnyCancellable?
     private var streamSubscription: AnyCancellable?
     private var axSubscription: AnyCancellable?
     private var previewSubscription: AnyCancellable?
@@ -118,6 +135,8 @@ final class DemoViewModel: ObservableObject {
     @Published var busy = false
 
     init() {
+        liveSubscription = livePanel.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        micSubscription = micProof.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         streamSubscription = streamProof.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         axSubscription = axTrial.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         previewSubscription = preview.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -197,6 +216,8 @@ final class DemoViewModel: ObservableObject {
     }
 
     func stop() {
+        livePanel.close()
+        micProof.stop()
         streamProof.stop()
         axTrial.stop()
         runtime.requestStop()

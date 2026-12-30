@@ -10,7 +10,7 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
-    <key>NSMicrophoneUsageDescription</key><string>Cubiqo checks microphone permission when you explicitly request it. This prototype does not capture audio.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Cubiqo uses the microphone only when you explicitly start the local buffer test or the scoped GPT-Live test. The local test does not save or send audio.</string>
     <key>NSScreenCaptureUsageDescription</key><string>Cubiqo previews its own selected synthetic fixture window only when you request it; no frames are sent or saved.</string>
 </dict>
 </plist>
