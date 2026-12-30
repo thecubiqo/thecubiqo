@@ -139,7 +139,7 @@ const pipelineBase='http://127.0.0.1:3000/api/duo/';
 const pipelineApp=spawn(process.execPath,[require.resolve('next/dist/bin/next'),'dev','-H','127.0.0.1','-p','3000'],{
   env:{PATH:process.env.PATH,HOME:process.env.HOME,CI:'true',NODE_ENV:'development',NEXT_TELEMETRY_DISABLED:'1',
     NEXT_PUBLIC_SUPABASE_URL:url,NEXT_PUBLIC_SUPABASE_ANON_KEY:anon,SUPABASE_SERVICE_ROLE_KEY:service,
-    CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true',
+    CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true',CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED:'true',
     CUBIQO_DUO_TEST_PROJECT_ID:pipelineProject,CUBIQO_DUO_TEST_TASK_ID:pipelineTask},
   stdio:['ignore','ignore','ignore']
 });
@@ -171,11 +171,14 @@ try {
     env:{CUBIQO_RESEARCH_TEST_KEY:'synthetic'},fetchImpl:async (endpoint,options)=>{
       assert.equal(endpoint,'https://api.openai.com/v1/responses');
       assert.equal(JSON.parse(options.body).input,'Public research topic');
-      runCalls++;await sleep(75);return Response.json(response);
+      runCalls++;
+      const admitted=result(await admin.from('duo_tasks').select('status,metadata').eq('id',pipelineTask).single(),'Check admission before provider');
+      assert.equal(admitted.status,'running');assert.ok(admitted.metadata.native_research_lifecycle.run);
+      await sleep(75);return Response.json(response);
     }
   })});
   const publisher=createDuoResearchPublisher({env:{NODE_ENV:'development',CUBIQO_LIVE_RESEARCH_ENABLED:'true',
-    CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true',
+    CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true',CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED:'true',
     CUBIQO_DUO_TEST_PROJECT_ID:pipelineProject,CUBIQO_DUO_TEST_TASK_ID:pipelineTask,
     CUBIQO_DUO_TEST_ACCESS_TOKEN:owner.token}});
   const offer='v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
@@ -193,6 +196,10 @@ try {
   const request=(route,body={})=>fetch(origin+route,{method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),
     headers:{Origin:origin,'Content-Type':'application/json','X-Probe-Nonce':nonce,'X-Probe-Session':sessionToken},
     body:JSON.stringify(body)});
+  const wrongRun=randomUUID();
+  const lifecycleCall=(body,token)=>fetch(pipelineBase+'runtime-research',{method:'POST',headers:{
+    Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({projectID:pipelineProject,taskID:pipelineTask,...body})});
+  assert.equal((await lifecycleCall({action:'admit',runID:wrongRun,confirm:'start-local-research'},other.token)).status,409);
   const connected=await request('/session',{sdp:offer});
   assert.equal(connected.status,200);sessionToken=(await connected.json()).sessionToken;
   assert.equal((await request('/research/start',{query:'Public research topic',delegationId:'voice-ci-test'})).status,200);
@@ -209,6 +216,10 @@ try {
   const copy=await readFile(join(runDirectory,docs[0]));assert.equal(copy.length,complete.wordBytes);
   assert.equal(copy.subarray(0,4).toString('hex'),'504b0304');
   assert.equal((await stat(join(runDirectory,docs[0]))).mode&0o777,0o600);
+  const admitted=result(await admin.from('duo_tasks').select('status,metadata').eq('id',pipelineTask).single(),'Read running task');
+  assert.equal(admitted.status,'running');
+  assert.equal((await lifecycleCall({action:'admit',runID:wrongRun,confirm:'start-local-research'},owner.token)).status,409);
+  assert.equal((await lifecycleCall({action:'abandon',runID:wrongRun,confirm:'stop-local-research'},owner.token)).status,409);
   const preview=await(await request('/research/artifact')).json();
   assert.equal((await request('/research/publish',{ticket:'0'.repeat(48),confirm:'publish-verified-research'})).status,400);
   const publication=await request('/research/publish',{ticket:preview.publicationTicket,confirm:'publish-verified-research'});
@@ -216,10 +227,17 @@ try {
   const rows=result(await admin.from('duo_artifacts').select('*').eq('project_id',pipelineProject),'Read actual pipeline artifact');
   assert.equal(rows.length,1);assert.equal(rows[0].id,pipelineTask);assert.equal(rows[0].content,preview.markdown);
   assert.equal(rows[0].metadata.sha256,createHash('sha256').update(preview.markdown).digest('hex'));
+  assert.equal(rows[0].metadata.run,admitted.metadata.native_research_lifecycle.run);
+  const settled=result(await admin.from('duo_tasks').select('status').eq('id',pipelineTask).single(),'Read completed task');
+  assert.equal(settled.status,'completed');
+  const replay=await lifecycleCall({action:'complete',runID:rows[0].metadata.run,confirm:'publish-verified-research',
+    markdown:preview.markdown,sha256:rows[0].metadata.sha256},owner.token);
+  assert.equal(replay.status,200);
+  assert.equal((await lifecycleCall({action:'abandon',runID:rows[0].metadata.run,confirm:'stop-local-research'},owner.token)).status,200);
   assert.equal((await request('/research/publish',{ticket:preview.publicationTicket,confirm:'publish-verified-research'})).status,409);
   assert.equal((await request('/stop')).status,200);
   assert.equal((await request('/research/status')).status,409);
-  console.log('PASS: simulated Live delegation + research adapter, automatic private Word, actual broker publication to real authenticated Next/Supabase, independent readback and duplicate/STOP fences');
+  console.log('PASS: simulated Live delegation + research adapter, automatic private Word, actual broker publication to real authenticated Next/Supabase, atomic running-to-completed task and artifact, independent readback and duplicate/STOP fences');
 } finally {
   if(probe){probe.closeAllConnections();await new Promise(resolve=>probe.close(resolve));}
   if(manager)await manager.close();
@@ -228,3 +246,17 @@ try {
   const timer=setTimeout(()=>pipelineApp.kill('SIGKILL'),5000);
   await pipelineEnd;clearTimeout(timer);
 }
+
+const abandonedProject=randomUUID(), abandonedTask=randomUUID(), abandonedRun=randomUUID();
+result(await admin.from('duo_projects').insert({id:abandonedProject,user_id:owner.id,title:'CUBIQO LOCAL RESEARCH',
+  status:'working',metadata}),'Seed abandoned project');
+result(await admin.from('duo_tasks').insert({...baseTask,id:abandonedTask,project_id:abandonedProject,trace_id:randomUUID()}),'Seed abandoned task');
+const rpcArgs={p_user:owner.id,p_project:abandonedProject,p_task:abandonedTask,p_run:abandonedRun,
+  p_action:'admit',p_markdown:null,p_sha:null,p_count:null};
+assert.ok((await owner.client.rpc('native_research_lifecycle',rpcArgs)).error,'Remote authenticated user must not call privileged RPC directly');
+assert.equal(result(await admin.rpc('native_research_lifecycle',rpcArgs),'Admit abandoned task').status,'running');
+assert.equal(result(await admin.rpc('native_research_lifecycle',{...rpcArgs,p_action:'abandon'}),'Abandon task').status,'failed');
+assert.equal(result(await admin.rpc('native_research_lifecycle',{...rpcArgs,p_action:'complete',
+  p_markdown:a.markdown,p_sha:a.sha256,p_count:2}),'Deny late completion').status,'rejected');
+assert.equal(result(await admin.from('duo_artifacts').select('id').eq('task_id',abandonedTask),'Inspect abandoned artifacts').length,0);
+console.log('PASS: service-only lifecycle RPC; failed task cannot publish late');

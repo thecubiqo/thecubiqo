@@ -44,6 +44,12 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
   let sessionToken;
   let deadline = 0;
   let expiry, startTask, taskId, interrupt;
+  const lifecycle = typeof publishResearch?.admit === 'function';
+  let abandon;
+  function abandonCloud() {
+    if (!lifecycle || abandon) return;
+    abandon = Promise.resolve().then(()=>publishResearch.abandon()).catch(()=>undefined);
+  }
   let preview, publicationAttempted = false, wordAttempted = false;
   const stopped = new AbortController();
   function revoke() {
@@ -51,6 +57,7 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
     preview = undefined;
     clearTimeout(expiry);
     stopped.abort();
+    if (startTask) void startTask.catch(()=>undefined).then(abandonCloud);
     // A STOP can race the durable admission write. Interrupt that exact task
     // once its ID is available, never the latest task in another process.
     if (startTask && !interrupt) {
@@ -79,6 +86,8 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
         const html = await readFile(new URL('./index.html',import.meta.url),'utf8');
         return send(res,200,html.replace('PROBE_NONCE',nonce)
           .replace('RESEARCH_MODE',research ? 'enabled' : 'disabled')
+          .replace('LIFECYCLE_NOTICE',lifecycle ? 'This isolated Duo task is marked running before research starts. Publishing the verified report completes the task; stopping before publication attempts to mark it failed. No research topic is sent to Duo before publication.' : '')
+          .replace('PUBLICATION_OUTCOME',lifecycle ? 'Publishing completes the dedicated test task.' : 'The task stays open.')
           .replace('EXECUTION_MODE',!research && duo.execute ? 'enabled' : 'disabled')
           .replace('DUO_MODE',duo.mode === 'local-duo' ? 'Authorized local test Duo project aggregate counts will be shared with the provider when a status delegation runs.' : 'Synthetic Duo counts only; no project database accessed.'),'text/html; charset=utf-8');
       }
@@ -150,7 +159,13 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
             if (startTask) return send(res,409,{error:'research_already_attempted'});
             // A typed request has no Live delegation. Its local idempotency key
             // is never forwarded to the provider as a delegation identifier.
-            startTask = research.start({query,delegationId:delegationId ?? randomUUID(),signal:stopped.signal});
+            startTask = (async()=>{
+              if (lifecycle) {
+                await publishResearch.admit({signal:stopped.signal});
+                stopped.signal.throwIfAborted();
+              }
+              return research.start({query,delegationId:delegationId ?? randomUUID(),signal:stopped.signal});
+            })().catch(error=>{abandonCloud();throw error;});
             task = await startTask;
             taskId = task.taskId;
           } else {
@@ -160,6 +175,7 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
           if (!isActive()) return send(res,409,{error:'session_inactive'});
           if (!taskId || task.taskId !== taskId) throw new Error();
           const complete = task.status === 'completed' && task.artifactVerified === true;
+          if (['failed','interrupted','cancelled'].includes(task.status)) abandonCloud();
           if (req.url === '/research/artifact') {
             if (!complete) return send(res,409,{error:'artifact_unavailable'});
             const {markdown} = await research.readArtifact({taskId});

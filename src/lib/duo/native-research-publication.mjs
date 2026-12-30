@@ -89,7 +89,7 @@ async function researchScope(db,userID,projectID,taskID) {
   if ([project,task,all,...related].some(result => result.error)) throw new Error('scope_unavailable');
   const p = project.data, t = task.data;
   const marked = row => row?.metadata?.native_runtime_research === true &&
-    !row.metadata.native_runtime_fixture && !Object.hasOwn(row.metadata,'native_runtime_attempt');
+    !row.metadata.native_runtime_fixture && !Object.hasOwn(row.metadata,'native_runtime_attempt') && !Object.hasOwn(row.metadata,'native_research_lifecycle');
   if (all.count !== 1 || related.some(result => result.count !== 0) ||
       !marked(p) || p.title !== 'CUBIQO LOCAL RESEARCH' || p.status !== 'working' ||
       !marked(t) || t.title !== 'IMPORT RESEARCH REPORT' || t.status !== 'ready' ||
@@ -116,6 +116,42 @@ export async function publishNativeResearch(request,{env,supabaseUrl,requireApiU
   if (!userID || !db) return reject('unauthorized',401);
   let data;
   try { data = await readBody(request); } catch { return reject('invalid_request',400); }
+  if (data?.action !== undefined) {
+    if (env.CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED !== 'true') return reject('disabled',404);
+    const {action,runID,markdown,sha256} = data;
+    const complete = action === 'complete';
+    const confirmations = {admit:'start-local-research',complete:'publish-verified-research',abandon:'stop-local-research'};
+    if (typeof action !== 'string' || !Object.hasOwn(confirmations,action) || typeof runID !== 'string' || !uuid.test(runID) ||
+        data.confirm !== confirmations[action] || data.projectID !== projectID || data.taskID !== taskID ||
+        Object.keys(data).length !== (complete ? 7 : 5)) return reject('invalid_request',400);
+    const count = complete ? sourceCount(markdown) : null;
+    if (complete && (!count || sha256 !== digest(markdown))) return reject('invalid_document',400);
+    if (request.signal.aborted) return reject('stopped');
+    try {
+      const {data:result,error} = await db.rpc('native_research_lifecycle',{
+        p_user:userID,p_project:projectID,p_task:taskID,p_run:runID,p_action:action,
+        p_markdown:complete ? markdown : null,p_sha:complete ? sha256 : null,p_count:count
+      });
+      if (error || request.signal.aborted) return unknown();
+      if (result?.status === 'rejected') return reject('research_scope_rejected');
+      const expected = action === 'admit' ? 'running' : complete ? 'completed' : result?.status;
+      if (!['running','completed','failed'].includes(expected) || result?.status !== expected ||
+          (action === 'abandon' && expected === 'running')) return unknown();
+      const {data:task,error:taskError} = await db.from('duo_tasks').select('status,metadata,trace_id')
+        .eq('id',taskID).eq('project_id',projectID).eq('user_id',userID).maybeSingle();
+      if (taskError || task?.status !== expected || task.metadata?.native_research_lifecycle?.run !== runID ||
+          request.signal.aborted) return unknown();
+      if (!complete) return reply({status:expected},200);
+      const {data:row,error:rowError} = await db.from('duo_artifacts').select('id,trace_id,artifact_type,mime_type,title,content,metadata,storage_path')
+        .eq('task_id',taskID).eq('project_id',projectID).eq('user_id',userID).maybeSingle();
+      if (rowError || row?.id !== taskID || row.trace_id !== task.trace_id || row.content !== markdown ||
+          row.metadata?.sha256 !== sha256 || row.metadata.run !== runID || row.metadata.sourceCount !== count ||
+          row.metadata.native_runtime_research !== true || row.metadata.accounting !== 'local' ||
+          row.artifact_type !== 'research' || row.mime_type !== 'text/markdown' ||
+          row.title !== 'Local research report' || row.storage_path != null || request.signal.aborted) return unknown();
+      return reply({status:'verified',artifactVerified:true,sha256,taskStatus:'completed'},200);
+    } catch { return unknown(); }
+  }
   if (!data || Object.keys(data).length !== 5 || data.confirm !== 'publish-verified-research' ||
       data.projectID !== projectID || data.taskID !== taskID) return reject('explicit_confirmation_required',400);
   const {markdown,sha256} = data;

@@ -158,3 +158,23 @@ then the separate explicit preview approval publishes the report through the
 actual authenticated Next route into Supabase. It checks the independent
 persisted row and STOP/duplicate fences. The OpenAI offer and search response
 remain simulated; this is not live-provider verification.
+
+### Isolated lifecycle experiment (CI only)
+
+The real database CI fixture now also installs the service-role-only
+`native_research_lifecycle` transaction in its disposable local database.
+The independently enabled `CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED`
+switch must be set on both the development Next API and test broker. The
+normal launcher explicitly clears this switch. No product migration or
+hosted instance is configured for it.
+
+A dedicated marked ready task admits one random broker run with no topic or
+document uploaded, before the local provider is dispatched. On user-approved
+publication, the fixed task's report and completed status commit together.
+The route independently reads back task and artifact; mismatches fail closed.
+STOP or failed research attempts to mark the same run failed. A lost
+admission/stop response or crash can leave a running record; do not retry
+blindly. A committed completed record cannot be reverted by STOP.
+Existing manual publication, generic cloud planning, project cost, approvals
+and worker queues remain separate. This is narrow lifecycle orchestration,
+not the full general-purpose Duo execution or shared billing workflow.

@@ -183,3 +183,18 @@ test('the local authenticated publisher matches the real receiver and checks its
   await assert.rejects(publish({...payload(),signal}),/unverified/);
   assert.equal(h.inserts,1);
 });
+
+test('lifecycle API requires independent enable, exact scope and confirmation before RPC',async()=>{
+  const h=fixture(), runID='00000000-0000-4100-8100-000000000004';
+  const admission={projectID,taskID,runID,action:'admit',confirm:'start-local-research'};
+  assert.equal((await h.post(admission)).status,404);
+  h.env.CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED='true';
+  for(const malformed of [{...admission,runID:'x'},{...admission,confirm:'wrong'},{...admission,taskID:projectID},
+    {...admission,action:['admit']},{...admission,topic:'unapproved'}]) {
+    assert.equal((await h.post(malformed)).status,400);
+  }
+  assert.equal((await h.post(admission,{authorization:'Bearer wrong'})).status,401);
+  assert.equal((await h.post(admission)).status,502); // fixture intentionally lacks the real RPC
+  assert.equal(h.inserts,0);
+  assert.equal(h.task.status,'ready');
+});

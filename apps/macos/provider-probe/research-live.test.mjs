@@ -382,3 +382,25 @@ test('STOP during the approved disk check blocks the outbound Duo request',async
     assert.equal(sends,0);
   },async()=>{sends++;return receipt;});
 });
+
+test('isolated lifecycle reserves before publication and binds completion/abandon to the same run',async()=>{
+  const calls=[];
+  const publish=createDuoResearchPublisher({env:{...destination,CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED:'true'},
+    fetchImpl:async(_url,options)=>{
+      const request=JSON.parse(options.body);calls.push(request);
+      if(request.action==='admit')return Response.json({status:'running'});
+      if(request.action==='complete')return Response.json({...receipt,sha256:request.sha256,taskStatus:'completed'});
+      return Response.json({status:'completed'});
+    }});
+  const signal=new AbortController().signal;
+  await assert.rejects(publish({markdown,sha256,signal}),/unverified/);
+  assert.equal(calls.length,0);
+  await publish.admit({signal});
+  await assert.rejects(publish.admit({signal}),/already attempted/);
+  assert.deepEqual(await publish({markdown,sha256,signal}),{status:'verified',artifactVerified:true});
+  await publish.abandon();await publish.abandon();
+  assert.deepEqual(calls.map(x=>x.action),['admit','complete','abandon']);
+  assert.equal(new Set(calls.map(x=>x.runID)).size,1);
+  assert.equal(calls[0].markdown,undefined);
+  await assert.rejects(publish({markdown,sha256,signal}),/unverified/);
+});
