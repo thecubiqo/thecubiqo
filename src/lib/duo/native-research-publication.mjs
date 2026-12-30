@@ -118,6 +118,7 @@ export async function publishNativeResearch(request,{env,supabaseUrl,requireApiU
   try { data = await readBody(request); } catch { return reject('invalid_request',400); }
   if (data?.action !== undefined) {
     if (env.CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED !== 'true') return reject('disabled',404);
+    if (!isIsolatedTestDatabase(supabaseUrl)) return reject('test_scope_unconfigured',503);
     const {action,runID,markdown,sha256} = data;
     const complete = action === 'complete';
     const confirmations = {admit:'start-local-research',complete:'publish-verified-research',abandon:'stop-local-research'};

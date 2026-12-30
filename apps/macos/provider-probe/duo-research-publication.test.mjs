@@ -197,4 +197,7 @@ test('lifecycle API requires independent enable, exact scope and confirmation be
   assert.equal((await h.post(admission)).status,502); // fixture intentionally lacks the real RPC
   assert.equal(h.inserts,0);
   assert.equal(h.task.status,'ready');
+  h.services.supabaseUrl='https://pinned.example.org';
+  h.env.CUBIQO_DUO_TEST_SUPABASE_ORIGIN='https://pinned.example.org';
+  assert.equal((await h.post(admission)).status,503);
 });
