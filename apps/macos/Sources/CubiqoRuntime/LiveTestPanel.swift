@@ -10,6 +10,12 @@ final class LiveTestPanel: NSObject, ObservableObject, WKNavigationDelegate, WKU
     private var panel: NSWindow?
     private var view: WKWebView?
     @Published private(set) var active = false
+    var onDisconnect: (() -> Void)?
+    func pushFixtureFrame(_ encoded: String) async -> Bool {
+        guard active, let web=view, encoded.utf8.count < 350_000, encoded.utf8.allSatisfy({ ($0>=65 && $0<=90)||($0>=97 && $0<=122)||($0>=48 && $0<=57)||[43,47,61].contains($0) }) else { return false }
+        return (try? await web.evaluateJavaScript("window.cubiqoAcceptNativeFrame?.('" + encoded + "') === true")) as? Bool == true
+    }
+    func endFixtureFrames() { view?.evaluateJavaScript("window.cubiqoEndNativeFrames?.()") }
 
     func open() {
         if let panel { panel.makeKeyAndOrderFront(nil); return }
@@ -28,6 +34,7 @@ final class LiveTestPanel: NSObject, ObservableObject, WKNavigationDelegate, WKU
     func close() { tearDown(closeWindow: true) }
     private func tearDown(closeWindow: Bool) {
         active = false
+        onDisconnect?()
         if let web = view {
             // Ask the harness to stop, and unload the page to tear down media.
             web.evaluateJavaScript("document.getElementById('stop')?.click()")

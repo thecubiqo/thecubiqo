@@ -96,14 +96,14 @@ test('browser transport event flow gates delegation, suppresses duplicate and dr
   const {runInNewContext}=await import('node:vm');
   const {readFile}=await import('node:fs/promises');
   const code=await readFile(new URL('./client.js',import.meta.url),'utf8');
-  let channel, pc, lookups=0, trackStops=0, resolvePending, abortSignal;
+  let channel, pc, lookups=0, trackStops=0, resolvePending, abortSignal, images=[],draws=0;
   const delayed=new Map();let clock=0;
   const timer=(fn,ms)=>{const id=++clock;delayed.set(id,{fn,ms});return id;};
   const takeDelay=async(ms)=>{const row=[...delayed].find(([,t])=>t.ms===ms);assert(row);delayed.delete(row[0]);return row[1].fn();};
   const track={stop(){trackStops++;}};
   const stream={getTracks:()=>[track]};
   const elements=Object.fromEntries(['start','stop','status','change','evidence','card','audio'].map(id=>[id,{textContent:'',disabled:false}]));
-  elements.card.getContext=()=>({fillRect(){},fillText(){}});elements.card.captureStream=()=>stream;
+  elements.card.getContext=()=>({fillRect(){},fillText(){},drawImage(){draws++;}});elements.card.captureStream=()=>stream;
   elements.audio.pause=()=>{};elements.audio.play=async()=>{};
   class FakePC {
     constructor(){pc=this;this.iceGatheringState='complete';this.connectionState='connected';}
@@ -115,7 +115,7 @@ test('browser transport event flow gates delegation, suppresses duplicate and dr
     close(){this.connectionState='closed';}
   }
   const ctx={document:{getElementById:id=>elements[id],querySelector:()=>({content:'nonce'})},
-    window:{addEventListener(){}},navigator:{mediaDevices:{getUserMedia:async()=>stream}},RTCPeerConnection:FakePC,
+    window:{addEventListener(){}},Image:class{ constructor(){images.push(this);} },navigator:{mediaDevices:{getUserMedia:async()=>stream}},RTCPeerConnection:FakePC,
     AbortController,crypto:{randomUUID:()=> 'result-'+lookups},setTimeout:timer,clearTimeout:id=>delayed.delete(id),fetch:async(path,options)=>{
       if(path==='/session')return {ok:true,json:async()=>({sdp:'v=0\r\n'})};
       lookups++;abortSignal=options.signal;
@@ -126,8 +126,9 @@ test('browser transport event flow gates delegation, suppresses duplicate and dr
   await elements.start.onclick(); assert.equal(pc.remoteDescription.type,'answer');
   const push=event=>channel.onmessage({data:JSON.stringify(event)});
   const delegation=id=>({type:'session.delegation.created',delegation:{id,target:'client'}});
-  push(delegation('early'));assert.equal(lookups,0);
-  push({type:'session.started'});
+  push(delegation('early'));assert.equal(lookups,0);assert.equal(ctx.window.cubiqoAcceptNativeFrame('AAAA'),false);
+  push({type:'session.started'});assert.equal(ctx.window.cubiqoAcceptNativeFrame('AAAA'),true);images[0].onload();assert.equal(draws,1);
+  assert.equal(ctx.window.cubiqoAcceptNativeFrame('BBBB'),true);ctx.window.cubiqoEndNativeFrames();images[1].onload();assert.equal(draws,1);
   push(delegation('d1'));push(delegation('d1'));
   await takeDelay(1500);assert.equal(lookups,1);assert.equal(channel.sent.length,1);
   assert.match(channel.sent[0].content,/Simulated Duo fixture/);
@@ -136,6 +137,36 @@ test('browser transport event flow gates delegation, suppresses duplicate and dr
   assert.match(elements.evidence.textContent,/acknowledged results: 1/);
   push(delegation('d2'));const pending=takeDelay(1500);
   assert.equal(lookups,2);elements.stop.onclick();assert.equal(abortSignal.aborted,true);
+  assert.equal(ctx.window.cubiqoAcceptNativeFrame('CCCC'),false);
   resolvePending({ok:true,json:async()=>({source:'duo',total:1,completed:1,active:0,waiting:0,failed:0,other:0})});
   await pending;assert.equal(channel.sent.length,1);assert.equal(trackStops,2);assert.equal(pc.connectionState,'closed');
+});
+
+test('native fixture policy rejects external, arbitrary, resume and unverified outcome',async()=>{
+  const {eligibleFixture,validFixtureOutput,fixtureTitle,fixtureDescription,fixtureProjectTitle,fixtureProjectGoal}=await import('../../../src/lib/duo/native-fixture-policy.mjs');
+  const project={id:'p',user_id:'u',title:fixtureProjectTitle,goal:fixtureProjectGoal,status:'active',metadata:{native_runtime_fixture:true}};
+  const task={id:'t',project_id:'p',user_id:'u',title:fixtureTitle,description:fixtureDescription,status:'ready',risk_level:'low',approval_required:false,connector_platform:null,metadata:{native_runtime_fixture:true}};
+  const scope={project,task,userID:'u',projectID:'p',taskID:'t'};
+  assert(eligibleFixture(scope));
+  for (const patch of [{connector_platform:'gmail'},{status:'draft'},{approval_required:true},{user_id:'another'},{description:'arbitrary action'},{risk_level:'high'},{metadata:{}},{selected_route:'computer_use'}]) assert.equal(eligibleFixture({...scope,task:{...task,...patch}}),false);
+  assert.equal(eligibleFixture({...scope,project:{...project,goal:'other'}}),false);
+  const valid={artifactType:'deliverable',toolSteps:0,evidence:{route:'api'},artifactContent:'Cubiqo fixture one.\nCubiqo fixture two.'};
+  assert(validFixtureOutput(valid)); assert(!validFixtureOutput({...valid,artifactType:'handoff'})); assert(!validFixtureOutput({...valid,toolSteps:1})); assert(!validFixtureOutput({...valid,artifactContent:'success'}));
+});
+test('fixture dispatch requires accepted Live session, configured local mode, explicit confirmation and only one attempt',async()=>{
+  const port=18768,base='http://127.0.0.1:'+port;let executions=0;
+  const server=createProbe({port,key:'fake',fetchImpl:async()=>Response.json({transport:{sdp:'v=0\r\n'}},{status:201}),
+    duo:{mode:'local-duo',read:async()=>({source:'duo'}),execute:async()=>{executions++;return {status:'verified',artifactVerified:true};}}});
+  server.listen(port,'127.0.0.1');await once(server,'listening');
+  try{
+    const html=await(await fetch(base)).text();assert(html.includes('data-mode="enabled"'));const nonce=html.match(/name="probe-nonce" content="([^"]+)"/)[1];
+    const post=(path,body)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,'X-Probe-Nonce':nonce},body:JSON.stringify(body)});
+    const confirm={confirm:'run-one-internal-fixture'};
+    assert.equal((await post('/duo-execute',confirm)).status,409);
+    assert.equal((await post('/session',{sdp:offer})).status,200);
+    assert.equal((await post('/duo-execute',{...confirm,taskId:'arbitrary'})).status,400);
+    assert.deepEqual(await(await post('/duo-execute',confirm)).json(),{status:'verified',artifactVerified:true});
+    assert.equal((await post('/duo-execute',confirm)).status,409);
+    assert.equal(executions,1);
+  }finally{server.closeAllConnections();server.close();}
 });

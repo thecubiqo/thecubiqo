@@ -1,6 +1,8 @@
 import SwiftUI
 import AppKit
 import Combine
+import AVFoundation
+import CoreGraphics
 import CubiqoRuntimeCore
 
 @main
@@ -15,6 +17,9 @@ struct CubiqoRuntimeApp: App {
 
 struct RuntimeView: View {
     @StateObject private var state = DemoViewModel()
+    @State private var proofStarted = false
+    @State private var proofCounter = 0
+    private var deviceProof: Bool { ProcessInfo.processInfo.arguments.contains("--cubiqo-device-proof") }
 
     var body: some View {
         ScrollView {
@@ -31,12 +36,16 @@ struct RuntimeView: View {
                     .keyboardShortcut(.escape, modifiers: [])
                     .buttonStyle(.borderedProminent).tint(.red)
             }
+            if deviceProof { Text("DEVICE PROOF • SYNTHETIC CARD \\(proofCounter)").font(.title2).foregroundStyle(proofCounter.isMultiple(of: 2) ? .red : .blue) }
             Text("Local diagnostics only. Live test connection is separate and explicitly started.").font(.callout)
             GroupBox("GPT-Live test transport") {
                 HStack {
                     Button("Open local Live test") { state.livePanel.open() }.disabled(state.micProof.running || state.livePanel.active)
                     Button("Disconnect Live test") { state.livePanel.close() }
+                    Button("Share 15s synthetic window to Live") { state.liveScreen.start(panel:state.livePanel) }.disabled(!state.livePanel.active || state.liveScreen.running)
+                    Button("Stop sharing") { state.liveScreen.stop() }.disabled(!state.liveScreen.running)
                 }.padding(4)
+                Text(state.liveScreen.status).font(.caption).foregroundStyle(.secondary)
             }
             GroupBox("Conversation lane — simulated text") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -103,6 +112,39 @@ struct RuntimeView: View {
         .padding(24)
         }
         .onDisappear { state.stop() }
+        .task { if deviceProof, !proofStarted { proofStarted = true; await runDeviceProof() } }
+    }
+    @MainActor private func runDeviceProof() async {
+        func report(_ line: String) { print("CUBIQO_DEVICE_PROOF " + line); fflush(stdout) }
+        report("started: only own synthetic window and local mic buffer counts; no media recording or upload")
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        try? await Task.sleep(for: .seconds(1))
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            report("waiting for user microphone permission")
+            _ = await AVCaptureDevice.requestAccess(for: .audio)
+        }
+        report("microphone authorized=\(AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)")
+        if !CGPreflightScreenCaptureAccess() {
+            report("requesting own-window screen access; user may have to relaunch")
+            _ = CGRequestScreenCaptureAccess()
+        }
+        report("screen authorized=\(CGPreflightScreenCaptureAccess())")
+        state.micProof.start()
+        state.streamProof.start()
+        let deadline=ContinuousClock.now.advanced(by:.seconds(22))
+        while (state.micProof.running || state.streamProof.running) && ContinuousClock.now < deadline {
+            proofCounter += 1
+            try? await Task.sleep(for:.milliseconds(270))
+        }
+        if state.micProof.running || state.streamProof.running {
+            report("timeout: requesting stop; result not verified")
+            state.micProof.stop(); state.streamProof.stop()
+            try? await Task.sleep(for:.seconds(2))
+        }
+        report("microphone: \(state.micProof.status)")
+        report("screen: \(state.streamProof.status)")
+        report("finished; mic_running=\(state.micProof.running) screen_running=\(state.streamProof.running)")
+        NSApplication.shared.terminate(nil)
     }
 }
 
@@ -119,6 +161,8 @@ final class DemoViewModel: ObservableObject {
     let streamProof = LocalStreamProof()
     let micProof = LocalMicProof()
     let livePanel = LiveTestPanel()
+    let liveScreen = LiveFixtureScreenBridge()
+    private var liveScreenSubscription: AnyCancellable?
     private var micSubscription: AnyCancellable?
     private var liveSubscription: AnyCancellable?
     private var streamSubscription: AnyCancellable?
@@ -135,6 +179,8 @@ final class DemoViewModel: ObservableObject {
     @Published var busy = false
 
     init() {
+        livePanel.onDisconnect = { [weak self] in self?.liveScreen.stop() }
+        liveScreenSubscription = liveScreen.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         liveSubscription = livePanel.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         micSubscription = micProof.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         streamSubscription = streamProof.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -216,6 +262,7 @@ final class DemoViewModel: ObservableObject {
     }
 
     func stop() {
+        liveScreen.stop()
         livePanel.close()
         micProof.stop()
         streamProof.stop()

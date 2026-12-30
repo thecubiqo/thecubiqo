@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let pc, events, mic, stream, timer, generation=0, stopped=false, count=0, delegations=0, acks=0, card=0;
+let pc, events, mic, stream, timer, generation=0, stopped=false, count=0, delegations=0, acks=0, card=0, liveReady=false, nativeFrameEpoch=0;
 const sent=new Set(), seen=new Set(), pending=new Set();
 const abort = new AbortController();
 const ctx=$('card').getContext('2d');
@@ -10,13 +10,41 @@ function paint() {
   ctx.fillText(card%2?'BLUE / CUBIQO 27':'RED / CUBIQO 14',32,180);
 }
 paint();
+// The native panel can feed only the dedicated synthetic-window JPEG canvas.
+// Reject frames before provider start, after stop, or after native share ends.
+window.cubiqoAcceptNativeFrame=encoded=>{
+  if(stopped||!liveReady||typeof encoded!=='string'||encoded.length>350000||!/^[A-Za-z0-9+/=]+$/.test(encoded))return false;
+  const epoch=++nativeFrameEpoch;
+  const picture=new Image();
+  picture.onload=()=>{if(!stopped&&liveReady&&epoch===nativeFrameEpoch)ctx.drawImage(picture,0,0,$('card').width,$('card').height);};
+  picture.src='data:image/jpeg;base64,'+encoded;
+  return true;
+};
+window.cubiqoEndNativeFrames=()=>{nativeFrameEpoch++;if(!stopped)paint();};
 function stop(message='Stopped locally') {
-  generation++; stopped=true; abort.abort(); clearTimeout(timer); for(const t of pending)clearTimeout(t); pending.clear();
+  generation++; stopped=true;liveReady=false;nativeFrameEpoch++; abort.abort(); clearTimeout(timer); for(const t of pending)clearTimeout(t); pending.clear();
   events?.close(); pc?.close(); [mic,stream].forEach(s=>s?.getTracks().forEach(t=>t.stop()));
   $('audio').pause(); $('audio').srcObject=null; $('start').disabled=true; $('stop').disabled=true; $('change').disabled=true;
   $('status').textContent=message;
+  if(execButton)execButton.disabled=true;
 }
 $('stop').onclick=()=>stop();
+const execButton=$('execute');
+const executionStatus=$('execution-status');
+if(execButton&&execButton.dataset.mode==='enabled'){
+  execButton.hidden=false;
+  execButton.onclick=async()=>{
+    if(stopped||!liveReady)return;
+    execButton.disabled=true;
+    executionStatus.textContent='One internal test task admitted; disconnect cannot cancel an already admitted server run.';
+    try{
+      const r=await fetch('/duo-execute',{method:'POST',headers:{'Content-Type':'application/json','X-Probe-Nonce':document.querySelector('meta[name=probe-nonce]').content},body:JSON.stringify({confirm:'run-one-internal-fixture'}),signal:abort.signal});
+      if(stopped)return;
+      const result=await r.json();
+      executionStatus.textContent=r.ok&&result.status==='verified'&&result.artifactVerified===true?'Duo test artifact independently verified. Ask Live for current status.':'Execution unverified; inspect test board before any further attempt.';
+    }catch{if(!stopped)executionStatus.textContent='Execution unverified; inspect test board. No automatic retry.';}
+  };
+}
 $('change').onclick=()=>{card++;paint()};
 window.addEventListener('pagehide',()=>stop());
 function report(){ $('evidence').textContent='Events: '+count+'; delegations: '+delegations+'; acknowledged results: '+acks; }
@@ -43,7 +71,7 @@ $('start').onclick=async()=>{
     events.onmessage=({data})=>{
       if(stopped||g!==generation)return;
       let event;try{event=JSON.parse(data)}catch{return;} count++;
-      if(event.type==='session.started'){ready=true;$('status').textContent='Provider session started — now speak a synthetic test phrase';$('change').disabled=false;}
+      if(event.type==='session.started'){ready=true;liveReady=true;$('status').textContent='Provider session started — now speak a synthetic test phrase';$('change').disabled=false;if(execButton&&execButton.dataset.mode==='enabled')execButton.disabled=false;}
       if(ready&&event.type==='session.delegation.created'&&event.delegation?.target==='client'&&typeof event.delegation.id==='string'&&!seen.has(event.delegation.id)&&seen.size<20){
         seen.add(event.delegation.id);delegations++;
         const task=setTimeout(async()=>{pending.delete(task);if(stopped||g!==generation||events.readyState!=='open')return;
