@@ -1,6 +1,12 @@
 // CI-only real HTTP/Auth/PostgREST test. Never accepts a remote URL.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdtemp, readdir, stat, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createProbe } from '../../provider-probe/server.mjs';
+import { createResearchBroker } from '../../provider-probe/research-task.mjs';
+import { createDuoResearchPublisher } from '../../provider-probe/duo-research.mjs';
+import { runResearch } from '../../provider-probe/research.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
@@ -120,4 +126,105 @@ try {
   if(app.exitCode===null)app.kill('SIGTERM');
   const timer=setTimeout(()=>app.kill('SIGKILL'),5000);
   await ended;clearTimeout(timer);
+}
+
+// A second fresh project/task and Next server exercise the entire broker path
+// through real Duo SQL, including actual verified Markdown and automatic Word.
+// Both OpenAI endpoints are intentionally simulated; no provider key or spend.
+const pipelineProject=randomUUID(), pipelineTask=randomUUID(), pipelineTrace=randomUUID();
+result(await admin.from('duo_projects').insert({id:pipelineProject,user_id:owner.id,title:'CUBIQO LOCAL RESEARCH',
+  status:'working',metadata}),'Seed pipeline project');
+result(await admin.from('duo_tasks').insert({...baseTask,id:pipelineTask,project_id:pipelineProject,trace_id:pipelineTrace}),'Seed pipeline task');
+const pipelineBase='http://127.0.0.1:3000/api/duo/';
+const pipelineApp=spawn(process.execPath,[require.resolve('next/dist/bin/next'),'dev','-H','127.0.0.1','-p','3000'],{
+  env:{PATH:process.env.PATH,HOME:process.env.HOME,CI:'true',NODE_ENV:'development',NEXT_TELEMETRY_DISABLED:'1',
+    NEXT_PUBLIC_SUPABASE_URL:url,NEXT_PUBLIC_SUPABASE_ANON_KEY:anon,SUPABASE_SERVICE_ROLE_KEY:service,
+    CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true',
+    CUBIQO_DUO_TEST_PROJECT_ID:pipelineProject,CUBIQO_DUO_TEST_TASK_ID:pipelineTask},
+  stdio:['ignore','ignore','ignore']
+});
+const pipelineEnd=once(pipelineApp,'exit');
+const runDirectory=await mkdtemp(join(tmpdir(),'cubiqo-real-db-pipeline-'));
+let manager, probe;
+try {
+  let ready=false;
+  for(let n=0;n<90;n++){
+    if(pipelineApp.exitCode!==null)throw Error('Pipeline Next dev exited');
+    try {
+      const response=await fetch(pipelineBase+'runtime-status?project_id='+pipelineProject,{headers:{Authorization:'Bearer '+owner.token},
+        redirect:'error',signal:AbortSignal.timeout(10000)});
+      if(response.status===200) {assert.equal((await response.json()).total,1);ready=true;break;}
+    } catch {}
+    await sleep(500);
+  }
+  assert.ok(ready,'Pipeline Next server not ready');
+  const sources=['https://example.org/a','https://example.org/b'];
+  const markers=sources.map(u=>'([Reference]('+u+'))');
+  const text='Synthetic evidence A. '+markers[0]+'\n\nSynthetic evidence B. '+markers[1];
+  const response={status:'completed',output:[
+    {type:'web_search_call',status:'completed',action:{type:'search',sources:sources.map(url=>({type:'url',url}))}},
+    {type:'message',status:'completed',role:'assistant',content:[{type:'output_text',text,
+      annotations:sources.map((url,i)=>({type:'url_citation',url,title:'Example '+i,start_index:text.indexOf(markers[i]),
+        end_index:text.indexOf(markers[i])+markers[i].length}))}]}]};
+  let runCalls=0;
+  manager=await createResearchBroker({runDirectory,autoWord:true,worker:args=>runResearch(args,{
+    env:{CUBIQO_RESEARCH_TEST_KEY:'synthetic'},fetchImpl:async (endpoint,options)=>{
+      assert.equal(endpoint,'https://api.openai.com/v1/responses');
+      assert.equal(JSON.parse(options.body).input,'Public research topic');
+      runCalls++;await sleep(75);return Response.json(response);
+    }
+  })});
+  const publisher=createDuoResearchPublisher({env:{NODE_ENV:'development',CUBIQO_LIVE_RESEARCH_ENABLED:'true',
+    CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true',
+    CUBIQO_DUO_TEST_PROJECT_ID:pipelineProject,CUBIQO_DUO_TEST_TASK_ID:pipelineTask,
+    CUBIQO_DUO_TEST_ACCESS_TOKEN:owner.token}});
+  const offer='v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
+  const probePort=18798;
+  probe=createProbe({key:'synthetic',port:probePort,research:manager,publishResearch:publisher,
+    fetchImpl:async(endpoint,options)=>{
+      assert.equal(endpoint,'https://api.openai.com/v1/live/sessions');
+      assert.equal(JSON.parse(options.body).session.delegation.type,'client');
+      return Response.json({transport:{sdp:offer}},{status:201});
+    }});
+  probe.listen(probePort,'127.0.0.1');await once(probe,'listening');
+  const origin='http://127.0.0.1:'+probePort;
+  const nonce=(await(await fetch(origin)).text()).match(/name="probe-nonce" content="([^"]+)"/)[1];
+  let sessionToken='';
+  const request=(route,body={})=>fetch(origin+route,{method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),
+    headers:{Origin:origin,'Content-Type':'application/json','X-Probe-Nonce':nonce,'X-Probe-Session':sessionToken},
+    body:JSON.stringify(body)});
+  const connected=await request('/session',{sdp:offer});
+  assert.equal(connected.status,200);sessionToken=(await connected.json()).sessionToken;
+  assert.equal((await request('/research/start',{query:'Public research topic',delegationId:'voice-ci-test'})).status,200);
+  assert.equal((await request('/research/start',{query:'Public research topic',delegationId:'voice-ci-test'})).status,409);
+  let complete;
+  for(let n=0;n<100;n++){
+    const status=await request('/research/status');assert.equal(status.status,200);complete=await status.json();
+    if(complete.status!=='running')break;await sleep(50);
+  }
+  assert.equal(complete.status,'completed');assert.equal(complete.artifactVerified,true);
+  assert.equal(complete.wordVerified,true);assert.ok(complete.wordBytes>0);assert.equal(runCalls,1);
+  const files=await readdir(runDirectory);
+  const docs=files.filter(n=>n.endsWith('.docx'));assert.equal(docs.length,1);
+  const copy=await readFile(join(runDirectory,docs[0]));assert.equal(copy.length,complete.wordBytes);
+  assert.equal(copy.subarray(0,4).toString('hex'),'504b0304');
+  assert.equal((await stat(join(runDirectory,docs[0]))).mode&0o777,0o600);
+  const preview=await(await request('/research/artifact')).json();
+  assert.equal((await request('/research/publish',{ticket:'0'.repeat(48),confirm:'publish-verified-research'})).status,400);
+  const publication=await request('/research/publish',{ticket:preview.publicationTicket,confirm:'publish-verified-research'});
+  assert.equal(publication.status,200);assert.deepEqual(await publication.json(),{status:'verified',artifactVerified:true});
+  const rows=result(await admin.from('duo_artifacts').select('*').eq('project_id',pipelineProject),'Read actual pipeline artifact');
+  assert.equal(rows.length,1);assert.equal(rows[0].id,pipelineTask);assert.equal(rows[0].content,preview.markdown);
+  assert.equal(rows[0].metadata.sha256,createHash('sha256').update(preview.markdown).digest('hex'));
+  assert.equal((await request('/research/publish',{ticket:preview.publicationTicket,confirm:'publish-verified-research'})).status,409);
+  assert.equal((await request('/stop')).status,200);
+  assert.equal((await request('/research/status')).status,409);
+  console.log('PASS: simulated Live delegation + research adapter, automatic private Word, actual broker publication to real authenticated Next/Supabase, independent readback and duplicate/STOP fences');
+} finally {
+  if(probe){probe.closeAllConnections();await new Promise(resolve=>probe.close(resolve));}
+  if(manager)await manager.close();
+  await rm(runDirectory,{recursive:true,force:true});
+  if(pipelineApp.exitCode===null)pipelineApp.kill('SIGTERM');
+  const timer=setTimeout(()=>pipelineApp.kill('SIGKILL'),5000);
+  await pipelineEnd;clearTimeout(timer);
 }

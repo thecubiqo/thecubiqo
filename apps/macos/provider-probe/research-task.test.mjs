@@ -374,3 +374,35 @@ test('a broken ledger write prevents a second admission on stale in-memory state
   await assert.rejects(broker.start({...request,delegationId:'second'}),{code:'storage_unavailable'});
   assert.equal(calls,1);
 });
+
+test('automatic Word creation verifies local output and never overwrites a later edit', async t => {
+  const {open,runDirectory} = await setup(t);
+  const broker = await open(success,{autoWord:true});
+  const started = await broker.start(request);
+  const complete = await finished(broker);
+  assert.equal(complete.status,'completed');
+  assert.equal(complete.wordVerified,true);
+  const path=join(runDirectory,started.taskId+'.docx');
+  const bytes=await readFile(path);
+  assert.equal(complete.wordBytes,bytes.length);
+  assert.equal((await stat(path)).mode & 0o777,0o600);
+  assert.equal((await broker.exportDocx(started)).bytes,bytes.length);
+  await writeFile(path,'edited Word file');
+  const edited=await broker.status(started);
+  assert.equal(edited.artifactVerified,true);
+  assert.equal(edited.wordVerified,false);
+  await assert.rejects(broker.exportDocx(started),{code:'export_conflict'});
+  assert.equal(await readFile(path,'utf8'),'edited Word file');
+});
+
+test('automatic Word export cannot force a completed report after interrupted research', async t => {
+  const {open,runDirectory} = await setup(t);
+  const gate=Promise.withResolvers();
+  const broker=await open(()=>gate.promise,{autoWord:true});
+  const started=await broker.start(request);
+  await broker.interrupt(started);
+  gate.resolve(valid);
+  await wait(20);
+  assert.equal((await broker.status(started)).status,'interrupted');
+  assert.equal((await readdir(runDirectory)).some(name=>name.endsWith('.docx')),false);
+});

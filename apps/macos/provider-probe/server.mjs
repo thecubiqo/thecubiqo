@@ -175,7 +175,9 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
           // task identifiers in these browser-facing snapshots.
           return send(res,200,{status:task.status,progress:task.progress,message:task.message,
             artifactVerified:complete,result:complete ? task.result : null,
-            sourceCount:complete ? task.sourceCount : undefined,usage:reportedUsage(task.usage)});
+            sourceCount:complete ? task.sourceCount : undefined,usage:reportedUsage(task.usage),
+            wordVerified:complete && task.wordVerified === true && Number.isSafeInteger(task.wordBytes) && task.wordBytes > 0,
+            wordBytes:complete && task.wordVerified === true && Number.isSafeInteger(task.wordBytes) && task.wordBytes > 0 ? task.wordBytes : undefined});
         } catch (error) {
           if (error?.code === 'invalid_request') return send(res,400,{error:'invalid_request'});
           return send(res,502,{error:'research_unverified'});
@@ -243,7 +245,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       throw new Error('Set both scoped Live and research project keys before starting research.');
     const {createResearchBroker} = await import('./research-task.mjs');
     const {runResearch} = await import('./research.mjs');
-    research = await createResearchBroker({worker:runResearch});
+    research = await createResearchBroker({worker:runResearch,autoWord:true});
   }
   const server = createProbe({key:process.env.CUBIQO_LIVE_TEST_KEY,research,publishResearch,duo:research ? undefined :
     createDuoStatusReader({projectID:process.env.CUBIQO_DUO_TEST_PROJECT_ID,accessToken:process.env.CUBIQO_DUO_TEST_ACCESS_TOKEN,executionEnabled:process.env.CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED==='true'})});

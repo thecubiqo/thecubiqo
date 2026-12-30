@@ -161,8 +161,8 @@ function snapshot(t) {
   };
 }
 
-export async function createResearchBroker({runDirectory = defaultResearchDirectory(), worker, timeoutMs = 120000} = {}) {
-  if (typeof worker !== 'function' || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000 ||
+export async function createResearchBroker({runDirectory = defaultResearchDirectory(), worker, timeoutMs = 120000, autoWord = false} = {}) {
+  if (typeof worker !== 'function' || typeof autoWord !== 'boolean' || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000 ||
       typeof runDirectory !== 'string' || !isAbsolute(runDirectory)) reject('invalid_configuration');
   await mkdir(runDirectory, {recursive:true, mode:0o700});
   const info = await lstat(runDirectory);
@@ -209,6 +209,36 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
     const markdown = task.status === 'completed' && await verifiedRead(task);
     if (!markdown) reject('artifact_unavailable');
     return markdown;
+  }
+  async function wordBytes(markdown) {
+    const {renderResearchDocx} = await import('./research-docx.mjs');
+    return renderResearchDocx(markdown);
+  }
+  async function verifiedWord(task, markdown, bytes = undefined) {
+    bytes ??= await wordBytes(markdown);
+    const path = join(root,task.taskId + '.docx');
+    const copy = await readPrivate(path,bytes.length).catch(() => reject('export_conflict'));
+    if (!copy.equals(bytes)) reject('export_conflict');
+    if (await readCompleted(task) !== markdown) reject('artifact_unavailable');
+    return {path,bytes:bytes.length,sha256:digest(copy)};
+  }
+  async function writeWord(task, allowed) {
+    const markdown = await readCompleted(task);
+    const bytes = await wordBytes(markdown);
+    if (!allowed()) reject('interrupted');
+    try { await publish(root,task.taskId + '.docx',bytes,allowed,true); }
+    catch (err) { if (err.code !== 'EEXIST') throw err; }
+    const result = await verifiedWord(task,markdown,bytes);
+    if (!allowed()) reject('interrupted');
+    return result;
+  }
+  async function liveSnapshot(task) {
+    const result = snapshot(task);
+    if (!autoWord || task?.status !== 'completed') return result;
+    try {
+      const {bytes} = await verifiedWord(task,await readCompleted(task));
+      return {...result,wordVerified:true,wordBytes:bytes};
+    } catch { return {...result,wordVerified:false}; }
   }
   function publicationGate(signal) {
     if (signal !== undefined && !(signal instanceof AbortSignal)) reject('invalid_request');
@@ -300,6 +330,12 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
         clearTimeout(run.timer);
         run.detach();
         current = undefined;
+        // A requested research document automatically gets a private Word
+        // copy. Markdown remains verified if Word cannot be rendered/saved.
+        // No remote action happens here. Never overwrite an edited copy.
+        if (autoWord && !closing && !session?.aborted) {
+          await writeWord(find(run.id), () => !closing && !session?.aborted).catch(() => {});
+        }
       })
     ).catch(fail);
     return snapshot(started);
@@ -330,14 +366,14 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
       const prior = tasks.find(t => t.key === key);
       if (prior) {
         if (prior.query !== topic) reject('request_conflict');
-        return snapshot(await checked(prior));
+        return liveSnapshot(await checked(prior));
       }
       if (current) reject('task_active');
       if (tasks.length >= MAX_TASKS) reject('capacity_reached');
       return launch({taskId:randomUUID(), key, query:topic, attempt:1}, signal);
     }),
     status: ({taskId} = {}) => operation(async () =>
-      snapshot(await checked(taskId === undefined ? (current ? find(current.id) : tasks.at(-1)) : find(taskId)))),
+      liveSnapshot(await checked(taskId === undefined ? (current ? find(current.id) : tasks.at(-1)) : find(taskId)))),
     interrupt: ({taskId} = {}) => stop(taskId, 'interrupted'),
     cancel: ({taskId} = {}) => stop(taskId, 'cancelled'),
     resume: ({taskId,signal} = {}) => operation(async () => {
@@ -366,17 +402,7 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
     exportDocx: ({taskId,signal} = {}) => operation(async () => {
       const allowed = publicationGate(signal);
       const row = find(taskId);
-      const markdown = await readCompleted(row);
-      const {renderResearchDocx} = await import('./research-docx.mjs');
-      const bytes = renderResearchDocx(markdown);
-      const name = row.taskId + '.docx', path = join(root,name);
-      try { await publish(root,name,bytes,allowed,true); }
-      catch (err) { if (err.code !== 'EEXIST') throw err; }
-      const copy = await readPrivate(path, bytes.length).catch(() => reject('export_conflict'));
-      if (!copy.equals(bytes)) reject('export_conflict');
-      if (await readCompleted(row) !== markdown) reject('artifact_unavailable');
-      if (!allowed()) reject('interrupted');
-      return {path,bytes:bytes.length,sha256:digest(copy)};
+      return writeWord(row,allowed);
     }),
     close() {
       if (closePromise) return closePromise;

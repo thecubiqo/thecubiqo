@@ -63,3 +63,12 @@ The default directory is `~/Library/Application Support/Cubiqo/Research`. Set `C
 - Local files persist until the owner removes them. Archive completed research and select a fresh private run directory when the ledger is full. Keep any interrupted tasks in the original directory until resolved. Moving to a fresh directory starts a new deduplication history.
 
 These files contain no provider keys, SDP, screen images or audio. Operating system permissions protect the directory. The broker does not encrypt it separately or protect it against another process running as the same user.
+
+In the Live broker, a completed verified Markdown report now also triggers
+automatic local Word export (no extra click). Word remains a derivative,
+never replaces the canonical Markdown, and is verified by byte readback.
+If the Word copy cannot be created or has been edited, the Markdown report
+remains verified, and the UI does not claim a verified Word file. The manual
+export action can recheck or create a missing copy; it never overwrites edits.
+This is a local document operation only. Remote Duo publication still requires
+the explicit report-preview confirmation and isolated test scope.

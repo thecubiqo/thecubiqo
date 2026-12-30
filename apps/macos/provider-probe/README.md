@@ -150,3 +150,11 @@ No OpenAI request or remote Supabase project is involved.
 The job is evidence for the test route/database contract only; it is not
 verification of provider research, full app migrations, cloud planning,
 billing, or production readiness.
+
+The isolated database CI also runs a second fresh fixture from the actual
+Live broker and research adapter with synthetic provider responses. A
+delegated task automatically creates Markdown and Word, verifies local bytes,
+then the separate explicit preview approval publishes the report through the
+actual authenticated Next route into Supabase. It checks the independent
+persisted row and STOP/duplicate fences. The OpenAI offer and search response
+remain simulated; this is not live-provider verification.

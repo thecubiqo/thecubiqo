@@ -271,7 +271,9 @@ function createResearch() {
       inFlight = false;
       if (task.status === 'completed' && task.artifactVerified === true && task.progress === 100) {
         const result = typeof task.result === 'string' ? task.result.trim().slice(0,220) : '';
-        const message = 'Research finished. The saved document was verified.';
+        const word = task.wordVerified === true && Number.isSafeInteger(task.wordBytes) && task.wordBytes > 0;
+        const message = word ? 'Research finished. Markdown and Word documents were verified.' : 'Research finished. The saved report was verified.';
+        if (word) describe('word-status','Verified a Word copy in the local research folder ('+task.wordBytes+' bytes).');
         status(message+' '+result);
         $('read').hidden = false;
         // No report body, raw search results, URLs, or task text enter Live.
