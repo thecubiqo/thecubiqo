@@ -178,6 +178,7 @@ function commentary(id,content) {
 function createResearch() {
   let fragments = [], pending, settleTimer, pollTimer, inFlight = false, milestone = -1;
   let delegationId = null;
+  let ticket, publishing = false, wordTicket;
   const input = $('topic');
   const status = text => describe('research-status',text);
   const controls = disabled => { $('run').disabled = input.disabled = disabled; };
@@ -238,6 +239,12 @@ function createResearch() {
   async function update(path,body) {
     try {
       const response = await post(path,body);
+      if (path === '/research/start' && response.status === 400 && active()) {
+        attempted = inFlight = false;
+        controls(false);
+        status('Invalid public topic. Remove URLs, paths and control characters, then try again.');
+        return;
+      }
       if (!response.ok) throw Error();
       const task = await response.json();
       if (!active()) return;
@@ -245,6 +252,11 @@ function createResearch() {
       const meter = $('progress');
       meter.hidden = false;
       meter.value = task.progress;
+      if (task.usage) {
+        const {inputTokens,outputTokens,totalTokens,webSearchCalls} = task.usage;
+        describe('research-usage','Reported research usage · '+inputTokens+' input tokens · '+
+          outputTokens+' output tokens · '+totalTokens+' total · '+webSearchCalls+' web searches');
+      }
       if (task.status === 'running') {
         status('Research · '+task.progress+'% · '+task.message);
         // Avoid interrupting the conversation on every status poll.
@@ -290,15 +302,68 @@ function createResearch() {
   $('start').textContent = 'Start Live research';
   $('run').onclick = () => start(input.value.trim(),null);
   $('read').onclick = async () => {
-    if (!active()) return;
+    if (!active() || $('read').disabled || $('read').hidden) return;
+    $('read').disabled = true;
     try {
       const response = await post('/research/artifact',{});
       if (!response.ok) throw Error();
-      const {markdown} = await response.json();
+      const {markdown,publicationTicket,wordTicket:exportTicket} = await response.json();
       if (!active()) return;
+      if (typeof markdown !== 'string' || !markdown.trim()) throw Error();
       $('report').textContent = markdown;
       $('report').hidden = false;
-    } catch { if (active()) status('The saved report could not be verified.'); }
+      $('read').hidden = true;
+      if (typeof exportTicket === 'string' && /^[0-9a-f]{48}$/.test(exportTicket)) {
+        wordTicket = exportTicket;
+        $('word').hidden = false;
+      }
+      if (typeof publicationTicket === 'string' && /^[0-9a-f]{48}$/.test(publicationTicket)) {
+        ticket = publicationTicket;
+        $('publication').hidden = false;
+        $('publish').disabled = false;
+      }
+    } catch {
+      if (active()) {
+        $('read').disabled = false;
+        status('The saved report could not be verified.');
+      }
+    }
+  };
+  if ($('word')) $('word').onclick = async event => {
+    if (!active() || event?.isTrusted !== true || !wordTicket || $('report').hidden) return;
+    const confirmation = {ticket:wordTicket,confirm:'export-local-word'};
+    wordTicket = undefined;
+    $('word').disabled = true;
+    describe('word-status','Saving a Word copy locally…');
+    try {
+      const response = await post('/research/word',confirmation);
+      const result = await response.json();
+      if (!active()) return;
+      if (!response.ok || result.verified !== true || !Number.isSafeInteger(result.bytes) || result.bytes < 1)
+        throw Error();
+      describe('word-status','Verified a Word copy in the local research folder ('+result.bytes+' bytes).');
+    } catch {
+      if (active()) describe('word-status','Word export unverified. Check the local research folder.');
+    }
+  };
+  if ($('publish')) $('publish').onclick = async event => {
+    if (!active() || event?.isTrusted !== true || !ticket || publishing || $('report').hidden) return;
+    const confirmation = {ticket,confirm:'publish-verified-research'};
+    ticket = undefined;
+    publishing = true;
+    $('publish').disabled = true;
+    describe('publication-status','Sending the reviewed report to the Duo test task…');
+    try {
+      const response = await post('/research/publish',confirmation);
+      const result = await response.json();
+      if (!active()) return;
+      if (!response.ok || result.status !== 'verified' || result.artifactVerified !== true) throw Error();
+      const message = 'Duo verified the published report on the test task.';
+      describe('publication-status',message);
+      commentary(delegationId,message);
+    } catch {
+      if (active()) describe('publication-status','Publication unverified. Check the Duo test task. No automatic retry.');
+    } finally { publishing = false; }
   };
   return {
     receive,
@@ -308,6 +373,12 @@ function createResearch() {
       clearTimeout(pollTimer);
       controls(true);
       input.value = '';
+      ticket = wordTicket = undefined;
+      if ($('word')) $('word').hidden = true;
+      describe('word-status','');
+      if ($('publication')) $('publication').hidden = true;
+      if ($('publish')) $('publish').disabled = true;
+      if (publishing) describe('publication-status','Disconnected during publication. Check the Duo test task before retrying.');
       $('read').hidden = $('report').hidden = $('progress').hidden = true;
       $('report').textContent = '';
       if (inFlight) status('Disconnected. Check local task status before resuming.');

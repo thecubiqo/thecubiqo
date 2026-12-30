@@ -1,13 +1,14 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createContext,runInContext} from 'node:vm';
-import {mkdtemp,readFile,rm,readdir} from 'node:fs/promises';
+import {mkdtemp,readFile,rm,readdir,writeFile} from 'node:fs/promises';
 import {once} from 'node:events';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {createProbe} from './server.mjs';
 import {createResearchBroker} from './research-task.mjs';
+import {createDuoResearchPublisher,publicationConfirmation,reportDigest} from './duo-research.mjs';
 
 const source = await readFile(new URL('./client.js',import.meta.url),'utf8');
 const running = {status:'running',progress:5,message:'Accept the request'};
@@ -17,7 +18,8 @@ const immediate = () => new Promise(done=>setImmediate(done));
 function browser(snapshots=[running,complete]) {
   const timers = new Map(), requests = [], updates = [];
   const fields = Object.fromEntries(
-    ['topic','progress','research-status','read','report','run','start','stop','card','audio','change','status']
+    ['topic','progress','research-status','read','report','run','start','stop','card','audio','change','status',
+     'publish','publication','publication-status','word','word-status','research-usage']
       .map(id=>[id,{hidden:true,value:'',textContent:''}]));
   fields.card.getContext = () => ({fillRect(){},fillText(){}});
   fields.audio.pause = () => {};
@@ -140,10 +142,10 @@ test('research startup rejects missing credentials before acquiring disk state',
 
 const offer='v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
 let nextPort=19790;
-async function broker(research,exercise) {
+async function broker(research,exercise,publishResearch) {
   const port=nextPort++, base='http://127.0.0.1:'+port;
   let now=0;
-  const server=createProbe({key:'synthetic',research,port,now:()=>now,fetchImpl:async(_,opts)=>{
+  const server=createProbe({key:'synthetic',research,publishResearch,port,now:()=>now,fetchImpl:async(_,opts)=>{
     assert.match(JSON.parse(opts.body).session.instructions,/research/);
     return Response.json({transport:{sdp:offer}},{status:201});
   }});
@@ -158,11 +160,13 @@ async function broker(research,exercise) {
       'Content-Type':'application/json',Origin:base,'X-Probe-Nonce':nonce,'X-Probe-Session':session
     },body:JSON.stringify(data)});
     assert.equal((await post('/research/status')).status,409);
+    assert.equal((await post('/research/publish')).status,409);
     assert.equal((await post('/session',{sdp:offer+'m=video 9 UDP/TLS/RTP/SAVPF 96\r\n'})).status,400);
     const accepted=await post('/session',{sdp:offer});
     assert.equal(accepted.status,200);
     token=(await accepted.json()).sessionToken;
     assert.equal((await post('/research/status',{},'f'.repeat(48))).status,403);
+    assert.equal((await post('/research/publish',{},'f'.repeat(48))).status,403);
     assert.equal((await post('/duo-execute',{confirm:'run-one-internal-fixture'})).status,409);
     await exercise(post,ms=>{now=ms;});
   } finally { server.closeAllConnections();server.close(); }
@@ -179,7 +183,7 @@ test('research session binds one topic, hides paths, checks output and expires a
   };
   await broker(research,async(post,clock)=>{
     const goal={query:'urban trees',delegationId:'lookup-1'};
-    for (const body of [{...goal,tool:'arbitrary'},{...goal,query:'/private/notes'},[],{...goal,taskId}]){
+    for (const body of [{...goal,tool:'arbitrary'},{...goal,query:'/private/notes'},{...goal,query:'example.org'},[],{...goal,taskId}]){
       assert.equal((await post('/research/start',body)).status,400);
     }
     assert.equal((await post('/research/artifact')).status,409);
@@ -193,6 +197,7 @@ test('research session binds one topic, hides paths, checks output and expires a
     assert.equal(snapshot.artifactVerified,true);
     assert(!('taskId' in snapshot || 'privatePath' in snapshot));
     assert.deepEqual(await (await post('/research/artifact')).json(),{markdown:'# Verified'});
+    assert.equal((await post('/research/publish')).status,409);
     clock(300000);
     assert.equal((await post('/research/status')).status,409);
   });
@@ -220,4 +225,160 @@ test('STOP during admission interrupts the exact durable attempt before a worker
       assert(!(await readdir(root)).some(file=>file.endsWith('.md')));
     });
   } finally {await manager.close(); await rm(root,{recursive:true,force:true});}
+});
+
+const destination = {
+  CUBIQO_LIVE_RESEARCH_ENABLED:'true',
+  CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',
+  CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true',
+  CUBIQO_DUO_TEST_PROJECT_ID:'97b89411-61ed-4568-8cd8-d7f621cdd131',
+  CUBIQO_DUO_TEST_TASK_ID:'fdc22f66-9fa1-40d3-9bd3-69bbfc5f228a',
+  CUBIQO_DUO_TEST_ACCESS_TOKEN:'opaque-user-test-only'
+};
+const markdown='# Research\n\nTrees · [1](<https://example.org/a>) [2](<https://example.org/b>)\n';
+const sha256=reportDigest(markdown);
+const approval=ticket=>({confirm:publicationConfirmation,ticket});
+const goal={query:'tree cover',delegationId:'job_1'};
+const usage={inputTokens:4,outputTokens:7,totalTokens:11,webSearchCalls:1};
+const receipt={status:'verified',artifactVerified:true,sha256};
+
+test('publication is opt-in, uses a fixed test route, and requires the exact UTF-8 digest in the receipt',async()=>{
+  assert.equal(createDuoResearchPublisher({env:{}}),undefined);
+  for (const overrides of [
+    {NODE_ENV:'production'},{CUBIQO_NATIVE_DUO_TEST_ENABLED:'false'},{CUBIQO_LIVE_RESEARCH_ENABLED:undefined},
+    {CUBIQO_DUO_TEST_PROJECT_ID:'invalid'},{CUBIQO_DUO_TEST_TASK_ID:undefined},
+    {CUBIQO_DUO_TEST_ACCESS_TOKEN:'bad\nheader'},{CUBIQO_DUO_TEST_ACCESS_TOKEN:'sb_secret_test'}
+  ]) assert.throws(()=>createDuoResearchPublisher({env:{...destination,...overrides}}),/isolated/);
+  const signal=new AbortController().signal;
+  let calls=0;
+  const publish=createDuoResearchPublisher({env:destination,fetchImpl:async(url,options)=>{
+    calls++;
+    assert.equal(url,'http://127.0.0.1:3000/api/duo/runtime-research');
+    assert.equal(options.method,'POST');
+    assert.equal(options.redirect,'error');
+    assert.equal(options.headers.Authorization,'Bearer opaque-user-test-only');
+    assert.deepEqual(JSON.parse(options.body),{projectID:destination.CUBIQO_DUO_TEST_PROJECT_ID,
+      taskID:destination.CUBIQO_DUO_TEST_TASK_ID,confirm:publicationConfirmation,markdown,sha256});
+    return Response.json({...receipt,private:'hidden'});
+  }});
+  await assert.rejects(publish({markdown:markdown+'extra',sha256,signal}));
+  await assert.rejects(publish({markdown,sha256,signal:AbortSignal.abort()}));
+  assert.deepEqual(await publish({markdown,sha256,signal}),{status:'verified',artifactVerified:true});
+  assert.equal(calls,1);
+  for(const fake of [{...receipt,sha256:'0'.repeat(64)},{...receipt,artifactVerified:false},{status:'ok'}]) {
+    const bad=createDuoResearchPublisher({env:destination,fetchImpl:async()=>Response.json(fake)});
+    await assert.rejects(bad({markdown,sha256,signal}),/unverified/);
+  }
+});
+
+test('only a trusted click after preview publishes, and a lost acknowledgement cannot trigger another click',async()=>{
+  const ticket='e'.repeat(48);
+  const pending=Promise.withResolvers();
+  const app=browser([{...complete,usage},{markdown,publicationTicket:ticket},pending.promise]);
+  app.fields.topic.value=goal.query;
+  await app.fields.run.onclick();
+  assert.match(app.fields['research-usage'].textContent,/11 total/);
+  assert(app.fields.publication.hidden);
+  await app.fields.publish.onclick({isTrusted:true});
+  await app.fields.read.onclick();
+  assert.equal(app.fields.report.textContent,markdown);
+  assert.equal(app.fields.publication.hidden,false);
+  app.delegate();
+  await app.fields.publish.onclick({isTrusted:false});
+  assert.equal(app.requests.length,2);
+  const sending=app.fields.publish.onclick({isTrusted:true});
+  await app.fields.publish.onclick({isTrusted:true});
+  assert.equal(app.requests.length,3);
+  assert.deepEqual(app.requests[2],{path:'/research/publish',body:approval(ticket)});
+  app.stop();
+  pending.resolve(receipt);
+  await sending;
+  assert.match(app.fields['publication-status'].textContent,/Disconnected/);
+  assert.equal(app.fields.report.textContent,'');
+  assert.equal(app.fields.publication.hidden,true);
+  assert(!app.updates.some(event=>event.content?.includes('published report')));
+});
+
+test('verified report binds separate Word and Duo approvals and one durable publish attempt',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'cubiqo-preview-'));
+  let calls=0;
+  const research=await createResearchBroker({runDirectory:root,worker:async()=>({
+    markdown,sources:[{url:'https://example.org/a'},{url:'https://example.org/b'}]
+  })});
+  try {
+    const enter=Promise.withResolvers(),release=Promise.withResolvers();
+    const publish=createDuoResearchPublisher({env:destination,fetchImpl:async(_,options)=>{
+      calls++;
+      enter.resolve(JSON.parse(options.body));
+      await release.promise;
+      return Response.json(receipt);
+    }});
+    await broker(research,async post=>{
+      assert.equal((await post('/research/start',goal)).status,200);
+      assert.equal((await post('/research/publish',approval('a'.repeat(48)))).status,409);
+      for(let i=0;i<40 && (await research.status()).status==='running';i++) await immediate();
+      const preview=await (await post('/research/artifact')).json();
+      assert.equal(preview.markdown,markdown);
+      const approved=approval(preview.publicationTicket);
+      assert.equal((await post('/research/publish',{...approved,taskID:'other'})).status,400);
+      assert.equal((await post('/research/publish',{...approved,markdown:'# replacement'})).status,400);
+      assert.equal((await post('/research/publish',approval(preview.wordTicket))).status,400);
+      assert.equal((await post('/research/word',{confirm:'export-local-word',ticket:approved.ticket})).status,400);
+      const file=await (await post('/research/word',{confirm:'export-local-word',ticket:preview.wordTicket})).json();
+      assert(file.verified && file.bytes>0 && !('path' in file));
+      assert.equal(calls,0);
+      const request=post('/research/publish',approved);
+      const body=await enter.promise;
+      assert.equal(body.markdown,markdown);
+      assert.equal(body.sha256,sha256);
+      assert.equal((await post('/research/publish',approved)).status,409);
+      release.resolve();
+      assert.deepEqual(await (await request).json(),{status:'verified',artifactVerified:true});
+      assert.equal(calls,1);
+      const latest=await (await post('/research/artifact')).json();
+      assert.deepEqual(latest,{markdown});
+    },publish);
+  } finally { await research.close(); await rm(root,{recursive:true,force:true}); }
+});
+
+test('file changes between preview and publish cannot send altered Markdown to Duo',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'cubiqo-preview-'));
+  const research=await createResearchBroker({runDirectory:root,worker:async()=>({
+    markdown,sources:[{url:'https://example.org/a'},{url:'https://example.org/b'}]
+  })});
+  let sends=0;
+  try {
+    await broker(research,async post=>{
+      await post('/research/start',goal);
+      for(let i=0;i<40 && (await research.status()).status==='running';i++) await immediate();
+      const preview=await (await post('/research/artifact')).json();
+      assert.equal(preview.markdown,markdown);
+      const {taskId}=await research.status();
+      await writeFile(join(root,taskId+'.md'),'changed locally');
+      const result=await post('/research/publish',approval(preview.publicationTicket));
+      assert.equal(result.status,502);
+      assert.equal(sends,0);
+    },async()=>{sends++;return receipt;});
+  } finally { await research.close(); await rm(root,{recursive:true,force:true}); }
+});
+
+test('STOP during the approved disk check blocks the outbound Duo request',async()=>{
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  const task={...complete,taskId:'one'};
+  const research={
+    start:async()=>task,status:async()=>task,readArtifact:async()=>({markdown}),
+    claimPublication:async({signal})=>{entered.resolve(signal);await release.promise;return {markdown};}
+  };
+  let sends=0;
+  await broker(research,async post=>{
+    await post('/research/start',goal);
+    const preview=await (await post('/research/artifact')).json();
+    const result=post('/research/publish',approval(preview.publicationTicket));
+    const signal=await entered.promise;
+    await post('/stop');
+    assert(signal.aborted);
+    release.resolve();
+    assert.equal((await result).status,409);
+    assert.equal(sends,0);
+  },async()=>{sends++;return receipt;});
 });

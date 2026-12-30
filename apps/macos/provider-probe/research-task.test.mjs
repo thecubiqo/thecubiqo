@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmod, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -241,7 +242,12 @@ test('offline CLI interrupts, resumes, and reads the exact verified file without
   assert.ok(resumed.stdout.includes('completed 100%'));
   const file = join(runDirectory,'Demo',id+'.md');
   assert.ok(resumed.stdout.includes(file));
-  assert.equal(run('--demo','show',id).stdout.endsWith(await readFile(file,'utf8')),true);
+  assert.equal(run('--demo','show',id).stdout,await readFile(file,'utf8'));
+  const exported = run('--demo','export-docx',id);
+  assert.equal(exported.status,0,exported.stderr);
+  const bytes = await readFile(join(runDirectory,'Demo',id+'.docx'));
+  assert.equal(bytes.readUInt32LE(0),0x04034b50);
+  assert.ok(exported.stdout.includes(createHash('sha256').update(bytes).digest('hex')));
 });
 
 test('session STOP prevents dispatch across admission and interrupts later publication', async t => {
@@ -262,4 +268,109 @@ test('session STOP prevents dispatch across admission and interrupts later publi
   assert.equal(signal.aborted,true);
   assert.equal((await broker.status(accepted)).status,'interrupted');
   assert.equal((await readdir(runDirectory)).some(f=>f.endsWith('.md')),false);
+});
+
+test('a cancellation queued behind resume fences the worker before dispatch', async t => {
+  const {open} = await setup(t);
+  let starts = 0;
+  const broker = await open(async () => { starts++; return new Promise(()=>{}); });
+  const task = await broker.start(request);
+  await broker.interrupt(task);
+  const pending = broker.resume(task);
+  const cancelled = broker.cancel(task);
+  await pending;
+  assert.equal((await cancelled).status,'cancelled');
+  assert.equal(starts,1);
+});
+
+test('Duo reservation requires exact approved bytes and survives races and restarts', async t => {
+  const {open} = await setup(t);
+  const broker = await open();
+  const task = await broker.start(request);
+  const input = {taskId:task.taskId,sha256:createHash('sha256').update(md).digest('hex')};
+  await finished(broker);
+  await assert.rejects(broker.claimPublication({...input,sha256:'0'.repeat(64)}), {code:'artifact_unavailable'});
+  await assert.rejects(broker.claimPublication({...input,signal:AbortSignal.abort()}), {code:'interrupted'});
+  const race = await Promise.allSettled([broker.claimPublication(input),broker.claimPublication(input)]);
+  assert.deepEqual(race.filter(r=>r.status==='fulfilled').map(r=>r.value),[{markdown:md}]);
+  assert.equal(race.find(r=>r.status==='rejected').reason.code,'publication_already_attempted');
+  assert.equal((await broker.status(task)).publicationAttempted,true);
+  await broker.close();
+  const next = await open();
+  await assert.rejects(next.claimPublication(input),{code:'publication_already_attempted'});
+  assert.equal((await next.status(task)).publicationAttempted,true);
+  assert.deepEqual(await next.readArtifact(task),{markdown:md});
+});
+
+test('editing approved Markdown blocks subsequent publication and Word export', async t => {
+  const {open,runDirectory} = await setup(t);
+  const broker = await open();
+  const task = await broker.start(request);
+  await finished(broker);
+  const {markdown} = await broker.readArtifact(task);
+  const sha256 = createHash('sha256').update(markdown).digest('hex');
+  await writeFile(join(runDirectory,task.taskId+'.md'),markdown.replace('Rail','Road'));
+  await assert.rejects(broker.claimPublication({...task,sha256}),{code:'artifact_unavailable'});
+  await assert.rejects(broker.exportDocx(task),{code:'artifact_unavailable'});
+  const status = await broker.status(task);
+  assert.equal(status.artifactVerified,false);
+  assert.equal(status.publicationAttempted,false);
+  assert.equal((await readdir(runDirectory)).some(f=>f.endsWith('.docx')),false);
+});
+
+test('Word export verifies a private copy, accepts identical retries and never overwrites edits', async t => {
+  const {open,runDirectory} = await setup(t);
+  const broker = await open();
+  const task = await broker.start(request);
+  await finished(broker);
+  await assert.rejects(broker.exportDocx({...task,signal:AbortSignal.abort()}),{code:'interrupted'});
+  const first = await broker.exportDocx(task);
+  const bytes = await readFile(join(runDirectory,task.taskId+'.docx'));
+  assert.equal(bytes.length,first.bytes);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'),first.sha256);
+  assert.equal((await stat(first.path)).mode & 0o777,0o600);
+  assert.deepEqual(await broker.exportDocx(task),first);
+  await writeFile(first.path,'manual edit');
+  await assert.rejects(broker.exportDocx(task),{code:'export_conflict'});
+  assert.equal(await readFile(first.path,'utf8'),'manual edit');
+  assert.deepEqual(await broker.readArtifact(task),{markdown:md});
+});
+
+test('reported usage is detached, retained for failed attempts, and reset on manual resume', async t => {
+  const {open,runDirectory} = await setup(t);
+  const expected = {inputTokens:19,outputTokens:3,totalTokens:22,webSearchCalls:2};
+  let attempts = 0;
+  const broker = await open(async ({onUsage}) => {
+    if (++attempts === 1) {
+      await onUsage({...expected,raw:'do not retain'});
+      return new Promise(()=>{});
+    }
+    await onUsage({...expected,totalTokens:23});
+    throw Error('unverified response');
+  });
+  const task = await broker.start(request);
+  const visible = await broker.status(task);
+  assert.deepEqual(visible.usage,expected);
+  visible.usage.totalTokens = 99;
+  assert.deepEqual((await broker.interrupt(task)).usage,expected);
+  assert.equal((await broker.resume(task)).usage,null);
+  const failed = await finished(broker);
+  assert.equal(failed.status,'failed');
+  assert.equal(failed.usage,null);
+  const ledger = JSON.parse(await readFile(join(runDirectory,'tasks.json'),'utf8'));
+  assert.deepEqual(ledger.tasks[0].usageByAttempt,[expected,null]);
+});
+
+test('a broken ledger write prevents a second admission on stale in-memory state', async t => {
+  const {open,runDirectory,root} = await setup(t);
+  let calls = 0;
+  const broker = await open(async () => { calls++; return new Promise(()=>{}); });
+  const task = await broker.start(request);
+  await rename(join(runDirectory,'tasks.json'),join(root,'backup'));
+  // Simulate an unwritable destination even when tests run as root.
+  const staging = await mkdtemp(join(root,'directory-'));
+  await rename(staging,join(runDirectory,'tasks.json'));
+  await assert.rejects(broker.cancel(task));
+  await assert.rejects(broker.start({...request,delegationId:'second'}),{code:'storage_unavailable'});
+  assert.equal(calls,1);
 });

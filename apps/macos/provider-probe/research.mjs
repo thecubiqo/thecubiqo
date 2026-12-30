@@ -135,7 +135,17 @@ async function boundedJSON(response, signal) {
   return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
 }
 
-export async function runResearch({goal, signal, onProgress = () => {}},
+// A reported token total and observed tool calls are evidence for this
+// response only. Missing or inconsistent counters never become zero spend.
+function usageFrom(response) {
+  const {input_tokens:inputTokens, output_tokens:outputTokens, total_tokens:totalTokens} = response?.usage ?? {};
+  if (![inputTokens,outputTokens,totalTokens].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      inputTokens + outputTokens !== totalTokens || !Array.isArray(response?.output)) return null;
+  const webSearchCalls = response.output.filter(item => item?.type === 'web_search_call').length;
+  return webSearchCalls <= maxCalls ? {inputTokens,outputTokens,totalTokens,webSearchCalls} : null;
+}
+
+export async function runResearch({goal, signal, onProgress = () => {}, onUsage = () => {}},
   {env = process.env, fetchImpl = fetch} = {}) {
   const key = env.CUBIQO_RESEARCH_TEST_KEY;
   if (typeof key !== 'string' || !key.trim() || /\s/u.test(key)) throw new Error('research_disabled');
@@ -167,6 +177,10 @@ export async function runResearch({goal, signal, onProgress = () => {}},
     // Avoid propagating provider response bodies, request headers or goal text.
     throw new Error('research_provider_unavailable');
   }
+  // Even an incomplete or uncited report can have accounted usage.
+  stop.throwIfAborted();
+  const usage = usageFrom(response);
+  if (usage) await onUsage({...usage});
   await progress('validating');
   const {sources,paragraphs} = evidenceFrom(response);
   await progress('writing');
@@ -176,5 +190,5 @@ export async function runResearch({goal, signal, onProgress = () => {}},
   const markdown = ['# ' + escapeText(title), ...paragraphs, '## Sources', links.join('\n')].join('\n\n') + '\n';
   requireEvidence(Buffer.byteLength(markdown) <= 64 * 1024);
   stop.throwIfAborted();
-  return {title, markdown, sources};
+  return {title, markdown, sources, usage};
 }

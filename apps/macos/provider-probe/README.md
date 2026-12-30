@@ -77,9 +77,31 @@ a real CLI run with the enabled flag and research key. Use `status [task-id]`,
 manage persisted jobs after closing the local Live broker. The private
 default directory is ~/Library/Application Support/Cubiqo/Research on macOS.
 
-This is an isolated local research execution adapter. The cloud Duo planner
-and worker remain behind their existing review/approval gates. No real
-Duo project or Supabase task is created by this mode. Cloud integration
-requires a secure task mapping, atomic budget/retry handling and verified
-artifact persistence. Existing development-only Duo fixture integration
-remains separate.
+The local research executor remains separate from the cloud planner/worker.
+Optional development-only publication now connects a completed report to
+one fixed isolated Duo test task, after explicit confirmation and verified
+readback. Full cloud dispatch and unified budget accounting remain future
+stages. Existing approvals remain unchanged. See RESEARCH.md for details.
+
+### Duo test publication
+
+On both the local Next development process and the Live broker, set
+`CUBIQO_NATIVE_DUO_TEST_ENABLED=true`,
+`CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED=true`,
+`CUBIQO_DUO_TEST_PROJECT_ID` and `CUBIQO_DUO_TEST_TASK_ID`.
+The broker alone receives `CUBIQO_DUO_TEST_ACCESS_TOKEN` for the test user.
+Next must use an isolated test database and the pinned
+`CUBIQO_DUO_TEST_SUPABASE_ORIGIN` for a non-loopback database.
+Never configure production credentials.
+
+Use a dedicated project titled CUBIQO LOCAL RESEARCH (working, valid
+domain) and one task titled IMPORT RESEARCH REPORT (ready, low risk,
+no approval, API route or unset, no connector). Both need the test owner,
+valid trace UUIDs and metadata.native_runtime_research=true.
+No other tasks, jobs, dependencies, approvals, artifacts or workers.
+The task is dedicated to a single report. After inspecting the verified
+report, explicitly publish it. The API reads back the exact artifact.
+It does not complete the task or update the project's usage/cost.
+If the outcome is unknown, inspect the task before further action.
+The normal planning and approval gates and production behavior remain
+unchanged. Production rejects all native test routes.

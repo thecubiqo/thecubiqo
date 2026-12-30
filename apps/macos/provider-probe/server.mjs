@@ -3,11 +3,13 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { createDuoStatusReader } from './duo-status.mjs';
+import { createDuoResearchPublisher, publicationConfirmation, reportDigest } from './duo-research.mjs';
+import { normalizeTopic } from './research-task.mjs';
 
 const model = 'gpt-live-1.2';
 const endpoint = 'https://api.openai.com/v1/live/sessions';
 const maxBody = 64 * 1024;
-const researchPaths = ['/research/start','/research/status','/research/artifact'];
+const researchPaths = ['/research/start','/research/status','/research/artifact','/research/publish','/research/word'];
 const researchInstructions = [
   'You are Cubiqo. Keep talking with the user while a local research task runs.',
   'Delegate once only after the user says “Research” followed by a public topic. Wait until their request is complete.',
@@ -17,8 +19,24 @@ const researchInstructions = [
   'No desktop, project, file access, or sending commands. Answer ordinary questions conversationally.'
 ].join(' ');
 
-export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createDuoStatusReader(), research, now = () => performance.now() } = {}) {
+function reportedUsage(usage) {
+  if (!usage) return;
+  const {inputTokens,outputTokens,totalTokens,webSearchCalls} = usage;
+  if ([inputTokens,outputTokens,totalTokens,webSearchCalls].every(n => Number.isSafeInteger(n) && n >= 0) &&
+      inputTokens + outputTokens === totalTokens && webSearchCalls <= 3)
+    return {inputTokens,outputTokens,totalTokens,webSearchCalls};
+}
+
+function confirmedPreview(data,confirm,ticket) {
+  return ticket && data && Object.keys(data).length === 2 && data.confirm === confirm &&
+    typeof data.ticket === 'string' && /^[0-9a-f]{48}$/.test(data.ticket) &&
+    timingSafeEqual(Buffer.from(data.ticket),Buffer.from(ticket));
+}
+
+export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createDuoStatusReader(), research, publishResearch, now = () => performance.now() } = {}) {
   if (!key) throw new Error('Set CUBIQO_LIVE_TEST_KEY to an approved, scoped test project key.');
+  if (publishResearch && (typeof publishResearch !== 'function' || typeof research?.claimPublication !== 'function'))
+    throw new Error('Publishing requires the local research broker.');
   const nonce = randomBytes(24).toString('hex');
   let attempted = false;
   // A page nonce protects loopback requests from other origins. Bind Duo access
@@ -26,9 +44,11 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
   let sessionToken;
   let deadline = 0;
   let expiry, startTask, taskId, interrupt;
+  let preview, publicationAttempted = false, wordAttempted = false;
   const stopped = new AbortController();
   function revoke() {
     sessionToken = undefined;
+    preview = undefined;
     clearTimeout(expiry);
     stopped.abort();
     // A STOP can race the durable admission write. Interrupt that exact task
@@ -82,6 +102,41 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
       }
       if (researchPaths.includes(req.url)) {
         if (!research) return send(res,409,{error:'research_disabled'});
+        if (req.url === '/research/word') {
+          if (!taskId || wordAttempted || !preview?.wordTicket) return send(res,409,{error:'word_unavailable'});
+          if (!confirmedPreview(data,'export-local-word',preview.wordTicket))
+            return send(res,400,{error:'preview_confirmation_required'});
+          wordAttempted = true;
+          try {
+            const file = await research.exportDocx({taskId,signal:stopped.signal});
+            if (!isActive()) return send(res,409,{error:'session_inactive'});
+            if (!Number.isSafeInteger(file?.bytes) || file.bytes <= 0 || !/^[0-9a-f]{64}$/.test(file.sha256))
+              throw Error();
+            return send(res,200,{verified:true,bytes:file.bytes});
+          } catch { return send(res,502,{error:'word_unverified'}); }
+        }
+        if (req.url === '/research/publish') {
+          if (!publishResearch) return send(res,409,{error:'publication_disabled'});
+          if (publicationAttempted) return send(res,409,{error:'publication_already_attempted'});
+          if (!preview || !taskId) return send(res,409,{error:'preview_required'});
+          if (!confirmedPreview(data,publicationConfirmation,preview.publicationTicket))
+            return send(res,400,{error:'preview_confirmation_required'});
+          // Reserve before the first await. No IDs, content or destinations
+          // from the page. The durable claim also rejects cross-session replay.
+          const {sha256} = preview;
+          publicationAttempted = true;
+          try {
+            const {markdown} = await research.claimPublication({taskId,sha256,signal:stopped.signal});
+            if (!isActive()) return send(res,409,{error:'session_inactive'});
+            if (typeof markdown !== 'string' || reportDigest(markdown) !== sha256) throw Error();
+            const result = await publishResearch({markdown,sha256,signal:stopped.signal});
+            if (!isActive()) return send(res,409,{error:'session_inactive'});
+            if (result?.status !== 'verified' || result.artifactVerified !== true) throw Error();
+            return send(res,200,{status:'verified',artifactVerified:true});
+          } catch {
+            return send(res,502,{error:'publication_unverified_no_retry'});
+          }
+        }
         const starting = req.url === '/research/start';
         if (!data || typeof data !== 'object' || Array.isArray(data) ||
             Object.keys(data).length !== (starting ? 2 : 0)) return send(res,400,{error:'invalid_request'});
@@ -89,8 +144,7 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
           let task;
           if (starting) {
             const {query,delegationId} = data;
-            if (typeof query !== 'string' || query.trim().length < 3 || query.length > 180 ||
-                /[\\/:\x00-\x1f]/.test(query) ||
+            if (!normalizeTopic(query) || query.length > 180 || query.includes(':') ||
                 !(delegationId === null || (typeof delegationId === 'string' && /^[\w-]{1,128}$/.test(delegationId))))
               return send(res,400,{error:'invalid_request'});
             if (startTask) return send(res,409,{error:'research_already_attempted'});
@@ -111,13 +165,17 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
             const {markdown} = await research.readArtifact({taskId});
             if (!isActive()) return send(res,409,{error:'session_inactive'});
             if (typeof markdown !== 'string' || !markdown.trim()) throw new Error();
-            return send(res,200,{markdown});
+            const publicationTicket = publishResearch && !publicationAttempted && !task.publicationAttempted ?
+              randomBytes(24).toString('hex') : undefined;
+            const wordTicket = typeof research.exportDocx === 'function' && !wordAttempted ? randomBytes(24).toString('hex') : undefined;
+            preview = {sha256:reportDigest(markdown),publicationTicket,wordTicket};
+            return send(res,200,{markdown,publicationTicket,wordTicket});
           }
           // Never expose the topic, local path, provider payload, or private
           // task identifiers in these browser-facing snapshots.
           return send(res,200,{status:task.status,progress:task.progress,message:task.message,
             artifactVerified:complete,result:complete ? task.result : null,
-            sourceCount:complete ? task.sourceCount : undefined});
+            sourceCount:complete ? task.sourceCount : undefined,usage:reportedUsage(task.usage)});
         } catch (error) {
           if (error?.code === 'invalid_request') return send(res,400,{error:'invalid_request'});
           return send(res,502,{error:'research_unverified'});
@@ -178,6 +236,7 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   let research;
+  const publishResearch = createDuoResearchPublisher();
   if (process.env.CUBIQO_LIVE_RESEARCH_ENABLED === 'true') {
     if (![process.env.CUBIQO_LIVE_TEST_KEY,process.env.CUBIQO_RESEARCH_TEST_KEY]
       .every(key => typeof key === 'string' && key.length > 0 && !/\s/.test(key)))
@@ -186,7 +245,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const {runResearch} = await import('./research.mjs');
     research = await createResearchBroker({worker:runResearch});
   }
-  const server = createProbe({key:process.env.CUBIQO_LIVE_TEST_KEY,research,duo:research ? undefined :
+  const server = createProbe({key:process.env.CUBIQO_LIVE_TEST_KEY,research,publishResearch,duo:research ? undefined :
     createDuoStatusReader({projectID:process.env.CUBIQO_DUO_TEST_PROJECT_ID,accessToken:process.env.CUBIQO_DUO_TEST_ACCESS_TOKEN,executionEnabled:process.env.CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED==='true'})});
   if (research) {
     const shutdown = async () => {

@@ -1,5 +1,5 @@
 // Run after next build in a clean checkout. Never send credentials or a task.
-// Both routes must reject even when both development switches are set.
+// All test routes must reject even when development switches are set.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -13,7 +13,7 @@ const app = spawn(process.execPath, [require.resolve('next/dist/bin/next'), 'sta
   env: {
     PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV:'production',
     NEXT_TELEMETRY_DISABLED:'1', CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',
-    CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED:'true'
+    CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED:'true', CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true'
   }
 });
 const ended = once(app, 'exit');
@@ -34,6 +34,7 @@ try {
     }
   }
   await disabled('runtime-execute', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  await disabled('runtime-research', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
 } finally {
   if (app.exitCode === null) app.kill('SIGTERM');
   const timer = setTimeout(()=>app.kill('SIGKILL'),5000);

@@ -55,13 +55,17 @@ async function readPrivate(path, max) {
   } finally { await file.close(); }
 }
 
-async function publish(root, name, data, allowed = () => true) {
+async function publish(root, name, data, allowed = () => true, exclusive = false) {
   const tmp = join(root, '.' + randomUUID() + '.tmp');
   const file = await open(tmp, 'wx', 0o600);
   try {
     try { await file.writeFile(data); await file.sync(); } finally { await file.close(); }
     if (!allowed()) reject('interrupted');
-    await rename(tmp, join(root, name));
+    if (exclusive) {
+      // An export may already have been opened and edited by the user.
+      await link(tmp, join(root, name));
+      await unlink(tmp);
+    } else await rename(tmp, join(root, name));
     const directory = await open(root, 'r');
     try { await directory.sync(); } finally { await directory.close(); }
   } finally { await unlink(tmp).catch(() => {}); }
@@ -117,24 +121,36 @@ function validateOutput(output) {
   return {sha256: digest(markdown), sourceCount: unique.size};
 }
 
+function cleanUsage(raw) {
+  const {inputTokens, outputTokens, totalTokens, webSearchCalls} = raw ?? {};
+  if (![inputTokens,outputTokens,totalTokens,webSearchCalls].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      inputTokens + outputTokens !== totalTokens || webSearchCalls > 3) return null;
+  return {inputTokens,outputTokens,totalTokens,webSearchCalls};
+}
+
 function validTask(t) {
   return t && typeof t.taskId === 'string' && UUID.test(t.taskId) &&
     typeof t.key === 'string' && /^[a-f0-9]{64}$/.test(t.key) &&
     typeof t.query === 'string' && normalizeTopic(t.query) === t.query &&
     Number.isInteger(t.attempt) && t.attempt >= 1 && t.attempt <= MAX_ATTEMPTS &&
-    (t.status === 'running' || Object.hasOwn(terminal, t.status)) &&
+    (t.usageByAttempt === undefined || (Array.isArray(t.usageByAttempt) && t.usageByAttempt.length === t.attempt &&
+      t.usageByAttempt.every(u => u === null || (cleanUsage(u) && Object.keys(u).length === 4)))) &&
+    (t.publicationAttempted === undefined || (t.publicationAttempted === true && ['completed','failed'].includes(t.status))) &&
+    typeof t.status === 'string' && (t.status === 'running' || Object.hasOwn(terminal, t.status)) &&
     Number.isInteger(t.stage) && t.stage >= 0 && t.stage < stages.length &&
     (t.sha256 === null ? t.status !== 'completed' && t.sourceCount === 0 :
-      typeof t.sha256 === 'string' && /^[a-f0-9]{64}$/.test(t.sha256) && t.stage === stages.length - 1 &&
+      ['completed','running'].includes(t.status) && typeof t.sha256 === 'string' &&
+      /^[a-f0-9]{64}$/.test(t.sha256) && t.stage === stages.length - 1 &&
       Number.isInteger(t.sourceCount) && t.sourceCount >= 2 && t.sourceCount <= 12);
 }
 
 function snapshot(t) {
   if (!t) return {taskId:null, status:'idle', progress:0, message:'No local research task.',
-    artifactVerified:false, canResume:false, steps:[], result:null, sourceCount:0};
+    artifactVerified:false, canResume:false, steps:[], result:null, sourceCount:0, usage:null, publicationAttempted:false};
   const completed = t.status === 'completed';
   return {
     taskId:t.taskId, status:t.status, attempt:t.attempt,
+    usage:cleanUsage(t.usageByAttempt?.at(-1)), publicationAttempted:t.publicationAttempted === true,
     progress:completed ? 100 : stages[t.stage][2],
     message:terminal[t.status] ?? stages[t.stage][1],
     artifactVerified:completed, canResume:t.status === 'interrupted' && t.attempt < MAX_ATTEMPTS,
@@ -153,17 +169,26 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
   if (!info.isDirectory() || !privateEntry(info)) reject('unsafe_directory');
   const root = await realpath(runDirectory);
   const unlock = await lockDirectory(root);
-  let tasks = [], current, closing = false, tail = Promise.resolve();
+  let tasks = [], current, closing = false, storageFault = false, tail = Promise.resolve();
+  const pendingStops = new Map();
   const serial = fn => {
     const next = tail.then(fn);
     tail = next.catch(() => {});
     return next;
   };
-  const operation = fn => closing ? Promise.reject(new Error('broker_closed')) : serial(fn);
+  const operation = fn => closing ? Promise.reject(new Error('broker_closed')) :
+    serial(() => storageFault ? reject('storage_unavailable') : fn());
   const find = id => tasks.find(t => t.taskId === id) ?? reject('unknown_task');
   async function save(task, allowed) {
+    if (storageFault) reject('storage_unavailable');
     const next = [...tasks.filter(t => t.taskId !== task.taskId), task];
-    await publish(root, 'tasks.json', JSON.stringify({version:1, tasks:next}), allowed);
+    try { await publish(root, 'tasks.json', JSON.stringify({version:1, tasks:next}), allowed); }
+    catch (err) {
+      // A failed fsync can leave an uncertain commit. Do not admit more work
+      // from an old in-memory ledger until the directory is reopened.
+      if (err.code !== 'interrupted') storageFault = true;
+      throw err;
+    }
     tasks = next;
     return task;
   }
@@ -179,6 +204,17 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
       return save({...task, status:'failed', sha256:null, sourceCount:0});
     }
     return task;
+  }
+  async function readCompleted(task) {
+    const markdown = task.status === 'completed' && await verifiedRead(task);
+    if (!markdown) reject('artifact_unavailable');
+    return markdown;
+  }
+  function publicationGate(signal) {
+    if (signal !== undefined && !(signal instanceof AbortSignal)) reject('invalid_request');
+    const allowed = () => !closing && !signal?.aborted;
+    if (!allowed()) reject('interrupted');
+    return allowed;
   }
   try {
     let ledger;
@@ -209,8 +245,11 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
   }
 
   async function launch(task, session) {
-    const started = await save({...task, status:'running', stage:0, sha256:null, sourceCount:0});
-    if (session?.aborted || closing) return snapshot(await save({...started,status:'interrupted'}));
+    const usageByAttempt = [...(task.usageByAttempt ?? Array(task.attempt-1).fill(null)),null];
+    const started = await save({...task, status:'running', stage:0, sha256:null, sourceCount:0, usageByAttempt});
+    if (session?.aborted || closing || pendingStops.has(task.taskId)) {
+      return snapshot(await save({...started,status:pendingStops.get(task.taskId)?.state ?? 'interrupted'}));
+    }
     const run = current = {id:task.taskId, controller:new AbortController()};
     const interrupt = () => {
       run.controller.abort();
@@ -220,6 +259,15 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
     session?.addEventListener('abort', interrupt, {once:true});
     const signal = run.controller.signal;
     const isCurrent = () => current === run && !signal.aborted;
+    const onUsage = raw => {
+      const usage = cleanUsage(raw);
+      return serial(async () => {
+        if (!isCurrent() || !usage) return;
+        const row = find(run.id);
+        if (row.usageByAttempt.at(-1)) return;
+        await save({...row,usageByAttempt:[...row.usageByAttempt.slice(0,-1),usage]});
+      });
+    };
     const onProgress = phase => serial(async () => {
       if (!isCurrent()) return;
       const index = stages.findIndex(([id]) => id === phase);
@@ -231,11 +279,14 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
     run.timer.unref();
     // Never await worker latency on the command queue. A late response or
     // progress callback can only affect the exact attempt that issued it.
-    Promise.resolve().then(() => isCurrent() && worker({goal:started.query, signal, onProgress})).then(output =>
+    Promise.resolve().then(() => isCurrent() && worker({goal:started.query, signal, onProgress, onUsage})).then(output =>
       serial(async () => {
         if (!isCurrent()) return;
         const manifest = validateOutput(output);
-        const row = await save({...find(run.id), stage:stages.length-1, ...manifest});
+        const prior = find(run.id);
+        const usage = prior.usageByAttempt.at(-1) ?? cleanUsage(output.usage);
+        const row = await save({...prior, stage:stages.length-1, ...manifest,
+          usageByAttempt:[...prior.usageByAttempt.slice(0,-1),usage]});
         if (!isCurrent()) return;
         try {
           await publish(root, artifact(row), output.markdown, isCurrent);
@@ -256,11 +307,17 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
 
   function stop(taskId, state) {
     if (current && current.id === taskId) current.controller.abort();
+    // A concurrent resume may still be awaiting its initial ledger write.
+    // Fence it now, before its queued cancellation could run too late.
+    const request = {state};
+    pendingStops.set(taskId, request);
     return operation(async () => {
       const row = find(taskId);
       if (current?.id === taskId) return snapshot(await terminalize(current, state));
       if (row.status === 'interrupted' && state === 'cancelled') return snapshot(await save({...row, status:state}));
       return snapshot(await checked(row));
+    }).finally(() => {
+      if (pendingStops.get(taskId) === request) pendingStops.delete(taskId);
     });
   }
   let closePromise;
@@ -283,17 +340,43 @@ export async function createResearchBroker({runDirectory = defaultResearchDirect
       snapshot(await checked(taskId === undefined ? (current ? find(current.id) : tasks.at(-1)) : find(taskId)))),
     interrupt: ({taskId} = {}) => stop(taskId, 'interrupted'),
     cancel: ({taskId} = {}) => stop(taskId, 'cancelled'),
-    resume: ({taskId} = {}) => operation(async () => {
+    resume: ({taskId,signal} = {}) => operation(async () => {
+      if (signal !== undefined && !(signal instanceof AbortSignal)) reject('invalid_request');
       const row = find(taskId);
       if (!snapshot(row).canResume) reject('cannot_resume');
       if (current) reject('task_active');
-      return launch({...row, attempt:row.attempt+1});
+      if (pendingStops.has(taskId) || signal?.aborted) return snapshot(row);
+      return launch({...row, attempt:row.attempt+1}, signal);
     }),
-    readArtifact: ({taskId} = {}) => operation(async () => {
+    readArtifact: ({taskId} = {}) => operation(async () => ({markdown:await readCompleted(find(taskId))})),
+    claimPublication: ({taskId,sha256,signal} = {}) => operation(async () => {
+      const allowed = publicationGate(signal);
       const row = find(taskId);
-      const markdown = row.status === 'completed' && await verifiedRead(row);
-      if (!markdown) reject('artifact_unavailable');
+      if (row.publicationAttempted) reject('publication_already_attempted');
+      if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) reject('invalid_request');
+      if (row.sha256 !== sha256) reject('artifact_unavailable');
+      const markdown = await readCompleted(row);
+      // Persist before releasing approved bytes to the remote adapter. A
+      // lost reply after this point must never trigger an automatic retry.
+      await save({...row,publicationAttempted:true}, allowed);
+      if (await readCompleted(row) !== markdown) reject('artifact_unavailable');
+      if (!allowed()) reject('interrupted');
       return {markdown};
+    }),
+    exportDocx: ({taskId,signal} = {}) => operation(async () => {
+      const allowed = publicationGate(signal);
+      const row = find(taskId);
+      const markdown = await readCompleted(row);
+      const {renderResearchDocx} = await import('./research-docx.mjs');
+      const bytes = renderResearchDocx(markdown);
+      const name = row.taskId + '.docx', path = join(root,name);
+      try { await publish(root,name,bytes,allowed,true); }
+      catch (err) { if (err.code !== 'EEXIST') throw err; }
+      const copy = await readPrivate(path, bytes.length).catch(() => reject('export_conflict'));
+      if (!copy.equals(bytes)) reject('export_conflict');
+      if (await readCompleted(row) !== markdown) reject('artifact_unavailable');
+      if (!allowed()) reject('interrupted');
+      return {path,bytes:bytes.length,sha256:digest(copy)};
     }),
     close() {
       if (closePromise) return closePromise;

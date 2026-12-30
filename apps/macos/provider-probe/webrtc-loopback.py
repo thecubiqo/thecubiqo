@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from zipfile import ZipFile
 
 from playwright.sync_api import sync_playwright
 
@@ -26,7 +27,7 @@ import { createProbe } from './server.mjs';
 const port = Number(process.argv[1]);
 const lines = createInterface({input:process.stdin});
 globalThis.fetch = async () => { throw Error('No external fetch allowed'); };
-let research;
+let research, publishResearch;
 if (process.argv[2]) {
   const {createResearchBroker} = await import('./research-task.mjs');
   const {runResearch} = await import('./research.mjs');
@@ -37,7 +38,7 @@ if (process.argv[2]) {
       await new Promise(done => setTimeout(done,1850)); // keep the conversation open while polling
       const links = ['https://example.org/a','https://example.org/b'];
       const text = 'Test finding. [1] and [2]';
-      return Response.json({status:'completed',output:[
+      return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:40,total_tokens:140},output:[
         {type:'web_search_call',status:'completed',action:{type:'search',sources:links.map(url => ({type:'url',url}))}},
         {type:'message',status:'completed',role:'assistant',content:[{type:'output_text',text,
           annotations:links.map((url,i) => ({type:'url_citation',title:'Source '+i,url,
@@ -46,9 +47,32 @@ if (process.argv[2]) {
       ]});
     }})
   });
+  if (process.argv[3] === 'publish') {
+    const {createDuoResearchPublisher} = await import('./duo-research.mjs');
+    const {createHash} = await import('node:crypto');
+    const env = {
+      CUBIQO_LIVE_RESEARCH_ENABLED:'true',CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',
+      CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true',CUBIQO_DUO_TEST_ACCESS_TOKEN:'fake-user-token',
+      CUBIQO_DUO_TEST_PROJECT_ID:'00000000-1111-4222-8333-444444444444',
+      CUBIQO_DUO_TEST_TASK_ID:'00000000-1111-4222-8333-555555555555'
+    };
+    let publishes=0;
+    publishResearch = createDuoResearchPublisher({env,fetchImpl:async(url,opts)=>{
+      const {taskId} = await research.status();
+      const {markdown} = await research.readArtifact({taskId});
+      const sha256 = createHash('sha256').update(markdown).digest('hex');
+      const body = JSON.parse(opts.body);
+      if (++publishes !== 1 || url !== 'http://127.0.0.1:3000/api/duo/runtime-research' ||
+          opts.method !== 'POST' || opts.redirect !== 'error' || opts.headers.Authorization !== 'Bearer fake-user-token' ||
+          body.projectID !== env.CUBIQO_DUO_TEST_PROJECT_ID || body.taskID !== env.CUBIQO_DUO_TEST_TASK_ID ||
+          body.confirm !== 'publish-verified-research' || body.markdown !== markdown || body.sha256 !== sha256)
+        throw Error('Unexpected Duo publication');
+      return Response.json({status:'verified',artifactVerified:true,sha256});
+    }});
+  }
 }
 const server = createProbe({
-  port, key:'local-fake-key', research,
+  port, key:'local-fake-key', research, publishResearch,
   duo:{
     mode:'local-duo',
     read:async () => ({source:'fixture',total:2,completed:1,active:1,waiting:0,failed:0,other:0}),
@@ -131,28 +155,34 @@ def read_line(process):
     return line.strip()
 
 
-def run(browser, root, force_h264=False, research_dir=""):
+def run(browser, root, force_h264=False, research_dir="", publish=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     origin = f"http://127.0.0.1:{port}"
     # Separate process per codec preserves the production one-attempt rule.
     with subprocess.Popen(
-        ["node", "--input-type=module", "-e", BROKER, str(port), research_dir], cwd=root,
+        ["node", "--input-type=module", "-e", BROKER, str(port), research_dir,
+         "publish" if publish else "local"], cwd=root,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={"PATH": os.environ["PATH"]},
     ) as process:
         try:
             assert read_line(process) == "ready"
             page = browser.new_page(service_workers="block", permissions=["microphone"])
             try:
-                exercise(page, process, origin, force_h264, bool(research_dir))
+                exercise(page, process, origin, force_h264, bool(research_dir), publish)
+                if research_dir:
+                    files = list(Path(research_dir).glob("*.docx"))
+                    assert len(files) == 1
+                    with ZipFile(files[0]) as document:
+                        assert b"urban trees" in document.read("word/document.xml")
             finally:
                 page.close()
         finally:
             process.terminate()
 
 
-def exercise(page, process, origin, force_h264, research):
+def exercise(page, process, origin, force_h264, research, publish):
     page.set_default_timeout(12_000)
     errors, calls = [], []
     page.on("pageerror", lambda err: errors.append(str(err)))
@@ -240,9 +270,31 @@ def exercise(page, process, origin, force_h264, research):
         page.click("#mute")
         wait("!document.querySelector('#read').hidden")
         wait("replies.at(-1).content.includes('2 sources')")
+        assert "140 total" in page.inner_text("#research-usage")
+        assert not page.is_visible("#publish") and not page.is_visible("#word")
         assert evaluate("replies.every(r => r.delegation_id === 'job_1' && r.type === 'session.commentary.append')")
         page.click("#read")
         wait("document.querySelector('#report').textContent.includes('# urban trees')")
+        page.click("#word")
+        wait("document.querySelector('#word-status').textContent.includes('Verified a Word copy')")
+        assert page.is_disabled("#word")
+        assert page.is_visible("#publish") == publish
+        if publish:
+            # Programmatic clicks and another model delegation cannot publish.
+            evaluate("""() => {
+                document.querySelector('#publish').click();
+                emitEvent({type:'session.delegation.created',offset_ms:5000,
+                           delegation:{id:'job_2',target:'client'}});
+            }""")
+            assert not page.is_disabled("#publish")
+            assert not any(path == "/research/publish" for path,_ in calls)
+            page.click("#publish")
+            wait("document.querySelector('#publication-status').textContent.includes('Duo verified')")
+            wait("replies.at(-1).content.includes('Duo verified')")
+            assert page.is_disabled("#publish")
+            assert evaluate("!JSON.stringify(replies).includes('urban trees')")
+        assert calls.count(("/research/publish", 200)) == int(publish)
+        assert calls.count(("/research/word", 200)) == 1
         with page.expect_response(origin + "/stop") as response:
             page.click("#stop")
         assert response.value.status == 200
@@ -252,7 +304,8 @@ def exercise(page, process, origin, force_h264, research):
         assert calls.count(("/research/artifact", 200)) == 1
         assert all(status == 200 and not path.startswith("/duo") for path,status in calls), calls
         assert not errors, errors
-        print("PASS: audio-only research, late transcript, one task, verified disk read, progress and STOP")
+        print("PASS: audio-only research, late transcript, one task, Word export and STOP,",
+              "simulated Duo publication verified" if publish else "Duo disabled")
         return
     wait("cubiqoLiveCanShare()")
     token = evaluate("sessionToken")
@@ -340,7 +393,8 @@ if __name__ == "__main__":
             print("Testing Chromium", chromium.version, "with real broker, fake media and local peers")
             run(chromium, target, force_h264=False)
             run(chromium, target, force_h264=True)
-            with tempfile.TemporaryDirectory() as directory:
-                run(chromium, target, research_dir=directory)
+            for publish in (False, True):
+                with tempfile.TemporaryDirectory() as directory:
+                    run(chromium, target, research_dir=directory, publish=publish)
         finally:
             chromium.close()

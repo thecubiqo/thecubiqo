@@ -25,9 +25,9 @@ async function demoWorker({signal, onProgress}) {
 
 async function main() {
   const query = params.join(' ');
-  if (!['start','status','resume','cancel','show'].includes(command) ||
+  if (!['start','status','resume','cancel','show','export-docx'].includes(command) ||
       (command === 'start' ? !normalizeTopic(query) : params.length !== 1 && !(command === 'status' && !params.length))) {
-    console.error('Usage: node research-cli.mjs [--demo] start "public topic" | status [task-id] | resume task-id | cancel task-id | show task-id');
+    console.error('Usage: node research-cli.mjs [--demo] start "public topic" | status [task-id] | resume task-id | cancel task-id | show task-id | export-docx task-id');
     process.exitCode = 2;
     return;
   }
@@ -38,21 +38,28 @@ async function main() {
     process.exitCode = 2;
     return;
   }
-  if (demo) console.log('Offline demo using simulated sources. No research provider is contacted.');
+  if (demo && command !== 'show') console.log('Offline demo using simulated sources. No research provider is contacted.');
   const worker = demo || !dispatch ? demoWorker : (await import('./research.mjs')).runResearch;
   const broker = await createResearchBroker({runDirectory:directory, worker});
-  let stopped = false;
-  const stop = () => { stopped = true; };
+  const controller = new AbortController();
+  const {signal} = controller;
+  const stop = () => controller.abort();
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   try {
-    const selector = {taskId:params[0]};
+    const selector = {taskId:params[0],signal};
     if (command === 'show') {
       const {markdown} = await broker.readArtifact(selector);
       process.stdout.write(markdown);
       return;
     }
-    let task = command === 'start' ? await broker.start({query, delegationId:randomUUID()}) :
+    if (command === 'export-docx') {
+      const result = await broker.exportDocx(selector);
+      console.log('Verified Word document ' + result.path);
+      console.log('Bytes ' + result.bytes + '  SHA-256 ' + result.sha256);
+      return;
+    }
+    let task = command === 'start' ? await broker.start({query, delegationId:randomUUID(),signal}) :
       await broker[command](selector);
     let previous;
     for (;;) {
@@ -62,13 +69,19 @@ async function main() {
       previous = line;
       if (!dispatch || task.status !== 'running') break;
       await wait(150);
-      task = await broker[stopped ? 'interrupt' : 'status']({taskId:task.taskId});
+      task = await broker.status({taskId:task.taskId});
     }
+    if (task.usage) {
+      const {inputTokens,outputTokens,totalTokens,webSearchCalls} = task.usage;
+      console.log('Attempt ' + task.attempt + ' reported ' + inputTokens + ' input tokens, ' +
+        outputTokens + ' output tokens, ' + totalTokens + ' total. Web search calls observed ' + webSearchCalls + '.');
+    } else if (!demo && task.taskId) console.log('No verified token usage for this attempt.');
+    if (task.publicationAttempted) console.log('Duo publication was reserved. Check the destination for the outcome.');
     if (task.artifactVerified) {
       console.log('Linked sources ' + task.sourceCount);
       console.log('Verified document ' + join(directory, task.taskId + '.md'));
     } else if (dispatch) {
-      process.exitCode = stopped ? 130 : 1;
+      process.exitCode = signal.aborted ? 130 : 1;
     }
   } finally {
     await broker.close();
@@ -79,7 +92,7 @@ async function main() {
 
 main().catch(error => {
   const safe = ['unknown_task','invalid_request','cannot_resume','directory_busy','unsafe_directory',
-    'artifact_unavailable','invalid_ledger','capacity_reached'];
+    'artifact_unavailable','invalid_ledger','capacity_reached','storage_unavailable','interrupted','export_conflict'];
   console.error(safe.includes(error.code) ? error.code : 'Local research could not be verified.');
   process.exitCode = 1;
 });

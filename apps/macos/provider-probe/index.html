@@ -39,9 +39,17 @@
   <input id="topic" maxlength="180" autocomplete="off" disabled>
   <button id="run" disabled>Research and save report</button>
   <p id="research-status" role="status"></p>
+  <p id="research-usage"></p>
   <progress id="progress" aria-label="Research progress" max="100" hidden></progress>
   <button id="read" hidden>Show saved report</button>
   <pre id="report" hidden></pre>
+  <button id="word" hidden>Save a Word copy locally</button>
+  <p id="word-status" role="status"></p>
+  <div id="publication" hidden>
+    <p>Review the report first. Publishing sends the entire Markdown report, including the topic and source links, to the <strong>IMPORT RESEARCH REPORT</strong> task in the <strong>CUBIQO LOCAL RESEARCH</strong> test project. The task stays open.</p>
+    <button id="publish" disabled>Publish report to Duo test task</button>
+  </div>
+  <p id="publication-status" role="status"></p>
 </section>
 <p id="playback"></p><p id="transport"></p>
 <canvas id="card" class="fixture" width="640" height="360" aria-label="Synthetic test card"></canvas>

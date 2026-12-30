@@ -148,3 +148,21 @@ test('provider failures, malformed JSON and oversized streams fail without retry
     assert.equal(calls,1);
   }
 });
+
+test('record observed tool calls and consistent token counts only, even before evidence fails', async () => {
+  const value = output();
+  value.usage = {input_tokens:75, output_tokens:1186, total_tokens:1261, raw:'private-provider-details'};
+  const expected = {inputTokens:75,outputTokens:1186,totalTokens:1261,webSearchCalls:1};
+  const observed = [];
+  const task = await run(value,{onUsage:usage=>observed.push(usage)});
+  assert.deepEqual(task.usage,expected);
+  assert.deepEqual(observed,[expected]);
+  value.status = 'incomplete';
+  await assert.rejects(run(value,{onUsage:usage=>observed.push(usage)}),/research_evidence_unverified/);
+  assert.deepEqual(observed,[expected,expected]);
+  for (const bad of [undefined, null, {}, {...value.usage,input_tokens:'75'},
+    {...value.usage,output_tokens:-1}, {...value.usage,total_tokens:8}, {...value.usage,total_tokens:1e25}]) {
+    const result = await run({...output(),usage:bad},{onUsage:()=>assert.fail('unexpected usage')});
+    assert.equal(result.usage,null);
+  }
+});
