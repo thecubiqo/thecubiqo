@@ -91,3 +91,51 @@ test('actual endpoint query helper scopes both project and tasks and rejects par
   assert.equal((await readRuntimeStatus(fake({count:99}),'u','p')).status,502);
   assert.equal((await readRuntimeStatus(fake({taskError:{message:'secret'}}),'u','p')).status,502);
 });
+
+test('browser transport event flow gates delegation, suppresses duplicate and drops result after local stop', async()=>{
+  const {runInNewContext}=await import('node:vm');
+  const {readFile}=await import('node:fs/promises');
+  const code=await readFile(new URL('./client.js',import.meta.url),'utf8');
+  let channel, pc, lookups=0, trackStops=0, resolvePending, abortSignal;
+  const delayed=new Map();let clock=0;
+  const timer=(fn,ms)=>{const id=++clock;delayed.set(id,{fn,ms});return id;};
+  const takeDelay=async(ms)=>{const row=[...delayed].find(([,t])=>t.ms===ms);assert(row);delayed.delete(row[0]);return row[1].fn();};
+  const track={stop(){trackStops++;}};
+  const stream={getTracks:()=>[track]};
+  const elements=Object.fromEntries(['start','stop','status','change','evidence','card','audio'].map(id=>[id,{textContent:'',disabled:false}]));
+  elements.card.getContext=()=>({fillRect(){},fillText(){}});elements.card.captureStream=()=>stream;
+  elements.audio.pause=()=>{};elements.audio.play=async()=>{};
+  class FakePC {
+    constructor(){pc=this;this.iceGatheringState='complete';this.connectionState='connected';}
+    addTrack(){}
+    createDataChannel(){channel={readyState:'open',sent:[],send(v){this.sent.push(JSON.parse(v));},close(){this.readyState='closed';}};return channel;}
+    async createOffer(){return {type:'offer',sdp:offer};}
+    async setLocalDescription(v){this.localDescription=v;}
+    async setRemoteDescription(v){this.remoteDescription=v;}
+    close(){this.connectionState='closed';}
+  }
+  const ctx={document:{getElementById:id=>elements[id],querySelector:()=>({content:'nonce'})},
+    window:{addEventListener(){}},navigator:{mediaDevices:{getUserMedia:async()=>stream}},RTCPeerConnection:FakePC,
+    AbortController,crypto:{randomUUID:()=> 'result-'+lookups},setTimeout:timer,clearTimeout:id=>delayed.delete(id),fetch:async(path,options)=>{
+      if(path==='/session')return {ok:true,json:async()=>({sdp:'v=0\r\n'})};
+      lookups++;abortSignal=options.signal;
+      if(lookups===2)return new Promise(resolve=>{resolvePending=resolve;});
+      return {ok:true,json:async()=>({source:'fixture',total:1,completed:0,active:1,waiting:0,failed:0,other:0})};
+    }};
+  runInNewContext(code,ctx);
+  await elements.start.onclick(); assert.equal(pc.remoteDescription.type,'answer');
+  const push=event=>channel.onmessage({data:JSON.stringify(event)});
+  const delegation=id=>({type:'session.delegation.created',delegation:{id,target:'client'}});
+  push(delegation('early'));assert.equal(lookups,0);
+  push({type:'session.started'});
+  push(delegation('d1'));push(delegation('d1'));
+  await takeDelay(1500);assert.equal(lookups,1);assert.equal(channel.sent.length,1);
+  assert.match(channel.sent[0].content,/Simulated Duo fixture/);
+  assert.equal(channel.sent[0].delegation_id,'d1');
+  push({type:'session.commentary.appended',client_event_id:'result-1'});
+  assert.match(elements.evidence.textContent,/acknowledged results: 1/);
+  push(delegation('d2'));const pending=takeDelay(1500);
+  assert.equal(lookups,2);elements.stop.onclick();assert.equal(abortSignal.aborted,true);
+  resolvePending({ok:true,json:async()=>({source:'duo',total:1,completed:1,active:0,waiting:0,failed:0,other:0})});
+  await pending;assert.equal(channel.sent.length,1);assert.equal(trackStops,2);assert.equal(pc.connectionState,'closed');
+});
