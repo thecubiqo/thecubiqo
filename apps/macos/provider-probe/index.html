@@ -1,0 +1,5 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="probe-nonce" content="PROBE_NONCE"><title>Cubiqo provider test</title></head><body>
+<h1>GPT-Live provider test</h1><p>One billable session, manual start only. Sends your microphone and a generated test card, never your screen or camera. Use synthetic test phrases only. Local stop disconnects the call; automatic local cutoff is 60 seconds. No recordings or transcripts saved by this harness. Provider retention and billing depend on your test project.</p>
+<button id="start">Start mic + test card session</button> <button id="stop" disabled>Stop / disconnect</button> <button id="change" disabled>Change test card</button>
+<p id="status" role="status">Not started</p><canvas id="card" width="640" height="360" aria-label="Synthetic test card"></canvas><p id="evidence">Events: 0; delegations: 0; acknowledged results: 0</p><audio id="audio" autoplay controls></audio>
+<script src="/client.js"></script></body></html>

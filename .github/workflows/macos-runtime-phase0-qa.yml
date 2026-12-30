@@ -32,3 +32,9 @@ jobs:
       - name: Build without production secrets
         if: always() && !cancelled()
         run: npm run build
+
+      - name: Provider probe contract (mock only)
+        if: always() && !cancelled()
+        run: |
+          node --check apps/macos/provider-probe/client.js
+          node --test apps/macos/provider-probe/probe.test.mjs

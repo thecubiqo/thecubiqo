@@ -14,3 +14,9 @@ Date: 2026-12-30. Scope: isolated development branch, synthetic fixture only.
 | Duo runtime integration | Simulated task and explicit standalone scope, not persistent Duo | NOT IMPLEMENTED |
 
 No software was installed or launched and no OS media permissions were modified. Test evidence is from source compiled and run on the Mac (no raw media, secrets or private data). All future real tests must use authorized synthetic content and explicit scoped grants. Do not claim P0 complete or progress to release until live capability, security and actual native action gates are independently verified.
+
+## Follow-up checkpoint
+
+- Native CI passed build, fixture smoke and full XCTest: https://github.com/thecubiqo/thecubiqo/actions/runs/52761550657.
+- Web regression passed install, existing tests, typecheck and build: https://github.com/thecubiqo/thecubiqo/actions/runs/52761550549.
+- Added a standalone, manually initiated localhost GPT-Live-1.2 WebRTC diagnostic. It offers microphone plus synthetic canvas video, fixed mock delegation result, one session attempt and local 60-second cutoff; no real desktop capture or actions. Node contract tests (mock upstream only) passed 2/2 locally. Live provider proof remains BLOCKED pending scoped test project access and explicit media consent. See `apps/macos/provider-probe/README.md`.
