@@ -8,7 +8,7 @@ struct CubiqoRuntimeApp: App {
     var body: some Scene {
         WindowGroup("Cubiqo Phase 0") {
             RuntimeView()
-                .frame(minWidth: 550, minHeight: 740)
+                .frame(minWidth: 550, minHeight: 800)
         }
     }
 }
@@ -74,6 +74,11 @@ struct RuntimeView: View {
                         Button("Preview this fixture window") { state.preview.captureFixtureWindow() }
                         Button("Clear") { state.preview.stop() }
                     }
+                    HStack {
+                        Button("Run 15s local stream proof") { state.streamProof.start() }.disabled(state.streamProof.running || state.streamProof.lockedOut)
+                        Button("Stop stream") { state.streamProof.stop() }.disabled(!state.streamProof.running)
+                    }
+                    Text(state.streamProof.status).font(.caption).foregroundStyle(.secondary)
                     Button("Check microphone permission") { state.preview.requestMicrophonePermission() }
                     Text(state.preview.microphoneStatus).font(.caption).foregroundStyle(.secondary)
                     if let image = state.preview.image {
@@ -98,6 +103,8 @@ final class DemoViewModel: ObservableObject {
     private var generation: UInt64 = 0
     let preview = PreviewController()
     let axTrial = AXTrialController()
+    let streamProof = LocalStreamProof()
+    private var streamSubscription: AnyCancellable?
     private var axSubscription: AnyCancellable?
     private var previewSubscription: AnyCancellable?
 
@@ -111,6 +118,7 @@ final class DemoViewModel: ObservableObject {
     @Published var busy = false
 
     init() {
+        streamSubscription = streamProof.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         axSubscription = axTrial.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         previewSubscription = preview.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
@@ -189,6 +197,7 @@ final class DemoViewModel: ObservableObject {
     }
 
     func stop() {
+        streamProof.stop()
         axTrial.stop()
         runtime.requestStop()
         generation &+= 1

@@ -27,3 +27,9 @@ No software was installed or launched and no OS media permissions were modified.
 - Previous provider-probe commit web CI (including mock probe tests) passed: https://github.com/thecubiqo/thecubiqo/actions/runs/52762337271. Native run for that commit was cancelled before executing any steps: https://github.com/thecubiqo/thecubiqo/actions/runs/52762337281; preceding native full XCTest remained green.
 - Added manual native own-app real AX code path. The sole write eligibility is exact bundle/PID/unique window/element ID/role and fixed synthetic A/B value. OS trust checked; independently resolved after write; unknown results not retried. No network, model, other app or arbitrary payload path.
 - On connected Mac: fresh isolated branch clone, native build, existing smoke and app bundle plist passed. The smoke still covers the in-memory fixture only. Actual GUI launch, AX calls, permission denial/revocation, real screen and mic or live provider test were not run. No OS permission changed. Actual real AX acceptance BLOCKED pending user-granted access and a manual test. A stop cannot preempt a previously admitted OS IPC call.
+
+
+## Local screen stream checkpoint
+
+- Added a manual own-window ScreenCaptureKit video stream diagnostic: 5fps configured maximum, 15-second local cutoff, count complete frames without storing pixels/buffers or recording/transmission; no system audio. Synchronous consumer stop fence and uncertain-shutdown lockout.
+- On the connected Mac, compiled native executable twice (including fail-closed lockout revision); in-memory smoke and bundle plist passed after each. No app launch, actual media capture, permission requests/grants, real stream frame count or provider requests. This demonstrates SDK/build feasibility only; QA-02/04 still need actual consented real-device/provider trials.

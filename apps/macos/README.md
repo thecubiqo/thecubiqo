@@ -48,3 +48,18 @@ Apple API references:
 - https://developer.apple.com/documentation/applicationservices/1460434-axuielementsetattributevalue
 - https://developer.apple.com/documentation/applicationservices/1459345-axuielementsetmessagingtimeout
 - https://developer.apple.com/documentation/appkit/nsaccessibilityprotocol
+
+
+## Bounded local stream proof
+
+The new **Run 15s local stream proof** button is separate from the one-shot preview and the live provider diagnostic. It checks the signed-bundle identifier, existing screen permission, own PID, unique own fixture window, and opens only a single-window ScreenCaptureKit video stream (no audio). The callback counts only complete frames without reading pixel values or retaining sample buffers. No recording or network output is connected. It requests OS shutdown after 15 seconds or local stop, permission loss, or a stream error. Local frame acceptance stops synchronously; OS shutdown may take longer. Errors after startup admission lock out new runs until app restart.
+
+Manual acceptance:
+- Denied permission: no stream and zero new frames.
+- Grant screen permission to the test app explicitly, start the proof and change the fixture window. Observe the count increase and verify the screen indicator. Stop midway; confirm the counter no longer grows and the OS indicator clears.
+- Let a second trial reach its 15-second local limit; verify no automatic restart. Test duplicate window rejection and permission revocation explicitly.
+- Log actual frame counts, run duration, OS indicator and permission conditions, not screen content. Revoke the test app's permission when done.
+
+Compile only: no real capture, permission change or actual frames tested. Full native WebRTC and selected-screen provider transmission remain unimplemented.
+
+Apple reference: https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos
