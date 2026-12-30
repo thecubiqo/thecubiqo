@@ -1,3 +1,4 @@
+import CubiqoRuntimeCore
 import SwiftUI
 import ScreenCaptureKit
 import CoreMedia
@@ -35,17 +36,22 @@ final class LocalStreamProof: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var lockedOut = false
     private var current: FrameCounter?
+    private(set) var outcome: MediaTrial = .idle
+    private var stopped = false
     private var task: Task<Void, Never>?
 
     func start() {
         guard !running, !lockedOut else { return }
         guard Bundle.main.bundleIdentifier == "ai.cubiqo.runtime.phase0",
               CGPreflightScreenCaptureAccess() else {
+            outcome = .blocked
             status = "Blocked: use the bundled app with explicit screen permission."
             return
         }
         let counter = FrameCounter()
         current = counter
+        stopped = false
+        outcome = .running
         running = true
         status = "Selecting only the own-app fixture window..."
         task = Task {
@@ -57,7 +63,10 @@ final class LocalStreamProof: ObservableObject {
                 current = nil
                 task = nil
                 running = false
-                status = final
+                if outcome == .running {
+                    outcome = stopped ? .interrupted : (CGPreflightScreenCaptureAccess() ? .failed : .blocked)
+                }
+                status = "Screen · \(outcome.rawValue) · " + final
             }
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -93,10 +102,14 @@ final class LocalStreamProof: ObservableObject {
                     status = "Local stream: \(counter.snapshot().count) complete frames · no upload/recording"
                     try await Task.sleep(for: .milliseconds(150))
                 }
+                let finished = ContinuousClock.now >= deadline
                 let wasFailed = counter.snapshot().failed
                 counter.stop()
                 try await localStream.stopCapture()
                 try localStream.removeStreamOutput(counter, type: .screen)
+                outcome = .result(authorized: CGPreflightScreenCaptureAccess(), started: true,
+                                  samples: counter.snapshot().count, stopped: stopped,
+                                  finished: finished, error: wasFailed)
                 final = wasFailed ? "Stream interrupted; frame counter stopped." : "Stopped · \(counter.snapshot().count) complete frames received locally."
             } catch {
                 counter.stop()
@@ -112,6 +125,7 @@ final class LocalStreamProof: ObservableObject {
 
     func stop() {
         guard running else { return }
+        stopped = true
         current?.stop()
         status = "Stopping local frame consumption; awaiting OS stream shutdown."
     }

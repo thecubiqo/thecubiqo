@@ -32,9 +32,22 @@ jobs:
       - name: Build without production secrets
         if: always() && !cancelled()
         run: npm run build
-
-      - name: Provider probe contract (mock only)
-        if: always() && !cancelled()
+  media-and-duo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Probe and Duo handler tests with fake upstreams
         run: |
           node --check apps/macos/provider-probe/client.js
-          node --test apps/macos/provider-probe/probe.test.mjs
+          node --test apps/macos/provider-probe/*.test.mjs
+      - name: Browser media loopback with synthetic tracks
+        run: |
+          python3 -m venv "$RUNNER_TEMP/peer"
+          "$RUNNER_TEMP/peer/bin/python" -m pip install playwright==1.56.0
+          CHROMIUM_PATH="$(command -v google-chrome)" "$RUNNER_TEMP/peer/bin/python" apps/macos/provider-probe/webrtc-loopback.py

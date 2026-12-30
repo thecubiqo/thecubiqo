@@ -196,10 +196,14 @@ public actor FixtureRuntime {
               request.value.utf8.count <= 500, request.expectedValue == request.value else {
             return reject(.invalidPayload)
         }
+        let commandStart = clock.now
         let wallTime = Date()
         guard request.expiresAt > wallTime, request.expiresAt <= min(grant.expiresAt, wallTime.addingTimeInterval(5)) else {
             return reject(.expiredCommand)
         }
+        // Bound the remaining TTL on both clocks so a wall-clock rollback
+        // during the driver's preflight read cannot extend this command.
+        let commandDeadline = commandStart.advanced(by: .seconds(request.expiresAt.timeIntervalSince(wallTime)))
         guard !seenActions.contains(request.actionID), !seenKeys.contains(request.idempotencyKey) else {
             return reject(.duplicate)
         }
@@ -217,12 +221,22 @@ public actor FixtureRuntime {
         do {
             // Compare independent current value with observation, before write.
             guard try driver.readValue() == latest.value else { return reject(.staleObservation) }
-            // Recheck the local fence immediately at the mutation boundary.
-            let applied = try stopFence.withPermit(authorizedFence) {
+            // A slow read or lock acquisition can outlive the original checks.
+            // Admit the write under the stop fence and revoke only after unlocking.
+            let admission = try stopFence.withPermit(authorizedFence) { () throws -> FixtureReason in
+                let wallNow = Date()
+                let now = clock.now
+                guard now < deadline, wallNow < grant.expiresAt else { return .expiredLease }
+                guard now < commandDeadline, wallNow < request.expiresAt else { return .expiredCommand }
+                guard observedAt.duration(to: now) <= freshness else { return .staleObservation }
                 try driver.setValue(request.value)
-                return true
+                return .ok
             }
-            guard applied == true else { revoke(); return reject(.stopped) }
+            guard let admission else { revoke(); return reject(.stopped) }
+            guard admission == .ok else {
+                if admission == .expiredLease { revoke() }
+                return reject(admission)
+            }
             let verified = try observe()
             guard verified.value == request.expectedValue else {
                 revoke()

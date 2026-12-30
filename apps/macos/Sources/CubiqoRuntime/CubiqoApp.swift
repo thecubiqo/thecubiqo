@@ -8,7 +8,7 @@ import CubiqoRuntimeCore
 @main
 struct CubiqoRuntimeApp: App {
     var body: some Scene {
-        WindowGroup("Cubiqo Phase 0") {
+        Window("Cubiqo Phase 0", id: "main") {
             RuntimeView()
                 .frame(minWidth: 550, minHeight: 650)
         }
@@ -22,8 +22,7 @@ struct RuntimeView: View {
     private var deviceProof: Bool { ProcessInfo.processInfo.arguments.contains("--cubiqo-device-proof") }
 
     var body: some View {
-        ScrollView {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Image(systemName: "cube.fill")
                     .font(.system(size: 40)).foregroundStyle(.red.opacity(0.75))
@@ -36,16 +35,32 @@ struct RuntimeView: View {
                     .keyboardShortcut(.escape, modifiers: [])
                     .buttonStyle(.borderedProminent).tint(.red)
             }
-            if deviceProof { Text("DEVICE PROOF • SYNTHETIC CARD \\(proofCounter)").font(.title2).foregroundStyle(proofCounter.isMultiple(of: 2) ? .red : .blue) }
-            Text("Local diagnostics only. Live test connection is separate and explicitly started.").font(.callout)
-            GroupBox("GPT-Live test transport") {
-                HStack {
-                    Button("Open local Live test") { state.livePanel.open() }.disabled(state.micProof.running || state.livePanel.active)
-                    Button("Disconnect Live test") { state.livePanel.close() }
-                    Button("Share 15s synthetic window to Live") { state.liveScreen.start(panel:state.livePanel) }.disabled(!state.livePanel.active || state.liveScreen.running)
-                    Button("Stop sharing") { state.liveScreen.stop() }.disabled(!state.liveScreen.running)
-                }.padding(4)
-                Text(state.liveScreen.status).font(.caption).foregroundStyle(.secondary)
+            if deviceProof {
+                Text("LOCAL DEVICE CHECK").font(.headline)
+                Text("Microphone and Cubiqo window only. This check never saves or uploads media.")
+                Text("SYNTHETIC CARD \(proofCounter)").font(.title2)
+                    .foregroundStyle(proofCounter.isMultiple(of: 2) ? .red : .blue)
+                Text(state.micProof.status)
+                Text(state.streamProof.status)
+                Spacer()
+            } else {
+            ScrollView {
+            VStack(alignment: .leading, spacing: 15) {
+            GroupBox("GPT-Live · test connection") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Button("Open local Live test") { state.livePanel.open() }
+                            .disabled(state.micProof.running || state.livePanel.active || state.liveScreen.running)
+                        Button("Disconnect") { state.livePanel.close() }.disabled(!state.livePanel.active)
+                    }
+                    Text(state.livePanel.message).font(.callout)
+                    HStack {
+                        Button("Share test window for 15s") { state.liveScreen.start(panel:state.livePanel) }
+                            .disabled(!state.livePanel.canShare || state.liveScreen.running || state.streamProof.running)
+                        Button("Stop sharing") { state.liveScreen.stop() }.disabled(!state.liveScreen.running)
+                    }
+                    Text(state.liveScreen.status).font(.caption).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
             }
             GroupBox("Conversation lane — simulated text") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -91,7 +106,7 @@ struct RuntimeView: View {
                         Button("Clear") { state.preview.stop() }
                     }
                     HStack {
-                        Button("Run 15s local stream proof") { state.streamProof.start() }.disabled(state.streamProof.running || state.streamProof.lockedOut)
+                        Button("Run 15s local stream proof") { state.streamProof.start() }.disabled(state.liveScreen.running || state.streamProof.running || state.streamProof.lockedOut)
                         Button("Stop stream") { state.streamProof.stop() }.disabled(!state.streamProof.running)
                     }
                     Text(state.streamProof.status).font(.caption).foregroundStyle(.secondary)
@@ -107,40 +122,60 @@ struct RuntimeView: View {
                     }
                 }.padding(4)
             }
-            Spacer()
-        }
-        .padding(24)
-        }
+            }
+            }
+            }
+        }.padding(20)
         .onDisappear { state.stop() }
         .task { if deviceProof, !proofStarted { proofStarted = true; await runDeviceProof() } }
     }
     @MainActor private func runDeviceProof() async {
         func report(_ line: String) { print("CUBIQO_DEVICE_PROOF " + line); fflush(stdout) }
-        report("started: only own synthetic window and local mic buffer counts; no media recording or upload")
+        let run = state.generation
+        func interrupted() -> Bool {
+            if Task.isCancelled || state.generation != run {
+                report("INTERRUPTED — permission wait or trial cancelled. No restart.")
+                return true
+            }
+            return false
+        }
+        report("started: local microphone buffer and synthetic window counts only")
         NSApplication.shared.activate(ignoringOtherApps: true)
         try? await Task.sleep(for: .seconds(1))
+        guard !interrupted() else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             report("waiting for user microphone permission")
             _ = await AVCaptureDevice.requestAccess(for: .audio)
         }
+        guard !interrupted() else { return }
         report("microphone authorized=\(AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)")
         if !CGPreflightScreenCaptureAccess() {
-            report("requesting own-window screen access; user may have to relaunch")
+            report("requesting screen access for the test window")
             _ = CGRequestScreenCaptureAccess()
         }
+        guard !interrupted() else { return }
         report("screen authorized=\(CGPreflightScreenCaptureAccess())")
         state.micProof.start()
         state.streamProof.start()
-        let deadline=ContinuousClock.now.advanced(by:.seconds(22))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(22))
         while (state.micProof.running || state.streamProof.running) && ContinuousClock.now < deadline {
+            guard !Task.isCancelled else { state.stop(); return }
             proofCounter += 1
-            try? await Task.sleep(for:.milliseconds(270))
+            try? await Task.sleep(for: .milliseconds(270))
         }
-        if state.micProof.running || state.streamProof.running {
-            report("timeout: requesting stop; result not verified")
-            state.micProof.stop(); state.streamProof.stop()
-            try? await Task.sleep(for:.seconds(2))
+        let timeout = state.micProof.running || state.streamProof.running
+        if timeout {
+            report("timeout: requesting stop")
+            state.micProof.stop()
+            state.streamProof.stop()
+            try? await Task.sleep(for: .seconds(2))
         }
+        let mic = state.micProof.outcome
+        let screen = state.streamProof.outcome
+        let result = timeout ? "TIMEOUT" : (interrupted() ? "INTERRUPTED" :
+            (mic == .passed && screen == .passed ? "PASS" :
+                (mic == .blocked || screen == .blocked ? "BLOCKED" : "FAIL")))
+        report("RESULT=\(result) microphone=\(mic.rawValue) screen=\(screen.rawValue)")
         report("microphone: \(state.micProof.status)")
         report("screen: \(state.streamProof.status)")
         report("finished; mic_running=\(state.micProof.running) screen_running=\(state.streamProof.running)")
@@ -155,7 +190,9 @@ final class DemoViewModel: ObservableObject {
     private var lease: FixtureLease?
     private var work: Task<Void, Never>?
     private var actionWork: Task<Void, Never>?
-    private var generation: UInt64 = 0
+    private(set) var generation: UInt64 = 0
+    private var leaseExpiry: Task<Void, Never>?
+    private var escapeMonitor: Any?
     let preview = PreviewController()
     let axTrial = AXTrialController()
     let streamProof = LocalStreamProof()
@@ -179,6 +216,13 @@ final class DemoViewModel: ObservableObject {
     @Published var busy = false
 
     init() {
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 && !event.isARepeat {
+                self?.stop()
+                return nil
+            }
+            return event
+        }
         livePanel.onDisconnect = { [weak self] in self?.liveScreen.stop() }
         liveScreenSubscription = liveScreen.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         liveSubscription = livePanel.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -203,6 +247,7 @@ final class DemoViewModel: ObservableObject {
         let epoch = generation
         work?.cancel()
         work = Task {
+            guard !Task.isCancelled, epoch == generation else { return }
             let initial = await conversation.start()
             guard epoch == generation, !Task.isCancelled else { return }
             workStatus = initial.rawValue
@@ -222,9 +267,19 @@ final class DemoViewModel: ObservableObject {
         busy = true
         let epoch = generation
         actionWork = Task {
+            guard !Task.isCancelled, epoch == generation else { return }
             let newLease = await runtime.authorizeSyntheticFixture()
             guard epoch == generation, !Task.isCancelled else { await runtime.revoke(); return }
+            leaseExpiry?.cancel()
             lease = newLease
+            leaseExpiry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(max(0, newLease.expiresAt.timeIntervalSinceNow))) }
+                catch { return }
+                guard let self, self.generation == epoch, self.lease?.epoch == newLease.epoch else { return }
+                self.authorized = false
+                self.lease = nil
+                self.actionStatus = "Lease expired. Grant again to continue."
+            }
             authorized = true
             actionStatus = "Fixture-only lease · expires in 30 seconds"
             busy = false
@@ -247,8 +302,9 @@ final class DemoViewModel: ObservableObject {
                 let receipt = await runtime.apply(request)
                 guard epoch == generation, !Task.isCancelled else { return }
                 actionStatus = "\(receipt.status.rawValue): \(receipt.reason.rawValue)"
-                fixtureValue = try await runtime.observe().value
+                let readback = try await runtime.observe().value
                 guard epoch == generation else { return }
+                fixtureValue = readback
                 if receipt.status != .verified { authorized = false; self.lease = nil; await runtime.revoke() }
             } catch {
                 guard epoch == generation else { return }
@@ -262,13 +318,14 @@ final class DemoViewModel: ObservableObject {
     }
 
     func stop() {
+        runtime.requestStop()
+        generation &+= 1
+        leaseExpiry?.cancel()
         liveScreen.stop()
         livePanel.close()
         micProof.stop()
         streamProof.stop()
         axTrial.stop()
-        runtime.requestStop()
-        generation &+= 1
         work?.cancel()
         actionWork?.cancel()
         preview.stop()

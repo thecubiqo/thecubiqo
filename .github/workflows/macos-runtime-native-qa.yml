@@ -17,8 +17,21 @@ jobs:
         with:
           persist-credentials: false
       - name: Build native app
-        run: swift build --package-path apps/macos --product CubiqoRuntime
+        run: sh apps/macos/Support/build-app.sh
       - name: Deterministic fixture smoke
         run: swift run --package-path apps/macos CubiqoRuntimeSmoke
       - name: XCTest fixture suite
         run: swift test --package-path apps/macos
+
+  portable-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Core XCTest and smoke without device permissions
+        run: |
+          swift --version
+          swift test --package-path apps/macos
+          swift run --package-path apps/macos CubiqoRuntimeSmoke

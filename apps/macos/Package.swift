@@ -16,3 +16,10 @@ let package = Package(
         .testTarget(name: "CubiqoRuntimeCoreTests", dependencies: ["CubiqoRuntimeCore"])
     ]
 )
+
+// Linux CI exercises the same portable authorization and evidence code even
+// when the macOS runner is queued. Only the shell uses Apple UI/media SDKs.
+#if os(Linux)
+package.products.removeAll { $0.name == "CubiqoRuntime" }
+package.targets.removeAll { $0.name == "CubiqoRuntime" }
+#endif

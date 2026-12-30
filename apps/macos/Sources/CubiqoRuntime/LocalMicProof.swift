@@ -1,3 +1,4 @@
+import CubiqoRuntimeCore
 import SwiftUI
 import AVFoundation
 
@@ -38,6 +39,11 @@ private final class MicSession: @unchecked Sendable {
             }
         }
     }
+    func healthy() async -> Bool {
+        await withCheckedContinuation { done in
+            queue.async { done.resume(returning: self.session.isRunning) }
+        }
+    }
     func stop() async {
         counter.stop()
         await withCheckedContinuation { (done: CheckedContinuation<Void,Never>) in
@@ -59,14 +65,19 @@ final class LocalMicProof: ObservableObject {
     @Published private(set) var status = "Mic proof off. No recording."
     @Published private(set) var running = false
     private var current: MicSession?
+    private(set) var outcome: MediaTrial = .idle
+    private var stopped = false
     func start() {
         guard !running else { return }
         guard Bundle.main.bundleIdentifier == "ai.cubiqo.runtime.phase0",
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            outcome = .blocked
             status = "Blocked: explicit microphone permission required in bundled test app."
             return
         }
         let trial = MicSession()
+        stopped = false
+        outcome = .running
         current = trial; running = true
         status = "Starting local microphone buffer counter..."
         Task {
@@ -74,17 +85,24 @@ final class LocalMicProof: ObservableObject {
             let deadline = ContinuousClock.now.advanced(by: .seconds(15))
             if started {
                 while trial.counter.snapshot().0 && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && ContinuousClock.now < deadline {
+                    guard await trial.healthy(), !stopped else { break }
                     status = "Local microphone: \(trial.counter.snapshot().1) buffers · no recording/upload"
                     try? await Task.sleep(for:.milliseconds(150))
                 }
             }
+            let healthy = await trial.healthy()
+            let finished = ContinuousClock.now >= deadline
             await trial.stop()
-            status = started ? "Stopped · \(trial.counter.snapshot().1) local audio buffers." : "Microphone did not start; no recording."
+            let samples = trial.counter.snapshot().1
+            outcome = .result(authorized: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+                              started: started, samples: samples, stopped: stopped, finished: finished && healthy)
+            status = "Microphone · \(outcome.rawValue) · \(samples) audio buffers. Capture off."
             current = nil; running = false
         }
     }
     func stop() {
         guard running else { return }
+        stopped = true
         current?.counter.stop()
         status = "Stopping: local buffer acceptance disabled."
     }

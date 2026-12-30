@@ -8,18 +8,35 @@ func require(_ condition: Bool, _ message: String) throws {
     if !condition { throw SmokeFailure(description: message) }
 }
 
+private struct SlowFixture: SyntheticFixtureDriver {
+    private var value = ""
+    func readValue() throws -> String {
+        Thread.sleep(forTimeInterval: 0.15)
+        return value
+    }
+    mutating func setValue(_ value: String) throws { self.value = value }
+}
+
 @main
 struct Smoke {
     static func action(_ lease: FixtureLease, _ observation: FixtureObservation,
                        key: String = UUID().uuidString, value: String = "synthetic",
-                       target: FixtureTarget = .note, operation: String = "set_fixture_value") -> FixtureAction {
+                       target: FixtureTarget = .note, operation: String = "set_fixture_value",
+                       ttl: TimeInterval = 3) -> FixtureAction {
         FixtureAction(idempotencyKey: key, sessionID: lease.sessionID, deviceID: lease.deviceID,
                       leaseEpoch: lease.epoch, observationID: observation.id, target: target,
                       operation: operation, value: value, expectedValue: value,
-                      expiresAt: min(lease.expiresAt, Date().addingTimeInterval(3)))
+                      expiresAt: min(lease.expiresAt, Date().addingTimeInterval(ttl)))
     }
 
     static func main() async throws {
+        try require(MediaTrial.result(authorized: false, started: false, samples: 0, stopped: false, finished: false) == .blocked, "permission denial")
+        try require(MediaTrial.result(authorized: true, started: true, samples: 0, stopped: false, finished: true) == .noData, "empty stream")
+        try require(MediaTrial.result(authorized: true, started: true, samples: 4, stopped: true, finished: true) == .interrupted, "STOP invalidation")
+        try require(!LiveConnection(reported: "connecting", hasVideo: true).canShare, "premature sharing")
+        try require(!LiveConnection(reported: "active", hasVideo: false).canShare, "absent video")
+        try require(LiveConnection(reported: "active", hasVideo: true).canShare, "negotiated video")
+        print("PASS: device proof and Live video gates (synthetic)")
         let runtime = FixtureRuntime()
         let lease = await runtime.authorizeSyntheticFixture()
         for i in 0..<20 {
@@ -54,7 +71,18 @@ struct Smoke {
         async let two = runtime.apply(action(lease, concurrentObs, value: "two"))
         let results = await [one, two]
         try require(results.filter { $0.status == .verified }.count == 1, "writer uniqueness failed")
-        print("PASS: one concurrent writer")
+        try require(results.filter { $0.status == .rejected && $0.reason == .staleObservation }.count == 1,
+                    "second writer did not fail closed")
+        print("PASS: one concurrent writer and one stale observation denial")
+        let slow = FixtureRuntime(driver: SlowFixture())
+        let slowLease = await slow.authorizeSyntheticFixture()
+        let slowObs = try await slow.observe()
+        let expired = await slow.apply(action(slowLease, slowObs, ttl: 0.1))
+        try require(expired.status == .rejected && expired.reason == .expiredCommand,
+                    "command outlived its TTL during the preflight read")
+        let unchanged = try await slow.observe()
+        try require(unchanged.value == slowObs.value, "expired write changed the fixture")
+        print("PASS: preflight expiry denied before mutation")
         let beforeRevoke = try await runtime.observe()
         runtime.requestStop()
         let stopped = await runtime.apply(action(lease, beforeRevoke))

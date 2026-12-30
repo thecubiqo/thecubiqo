@@ -11,6 +11,6 @@
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSMicrophoneUsageDescription</key><string>Cubiqo uses the microphone only when you explicitly start the local buffer test or the scoped GPT-Live test. The local test does not save or send audio.</string>
-    <key>NSScreenCaptureUsageDescription</key><string>Cubiqo previews its own selected synthetic fixture window only when you request it; no frames are sent or saved.</string>
+    <key>NSScreenCaptureUsageDescription</key><string>Local diagnostics inspect only the Cubiqo test window. Starting Live sharing sends the dedicated synthetic window to OpenAI for up to 15 seconds. No screen files are saved.</string>
 </dict>
 </plist>

@@ -4,7 +4,7 @@ import { createProbe } from './server.mjs';
 import { once } from 'node:events';
 import { createDuoStatusReader } from './duo-status.mjs';
 const port=18765, base='http://127.0.0.1:'+port;
-const offer='v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+const offer='v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
 test('key required; strict origin, bounded body, provider request contract, one attempt', async()=>{
   assert.throws(()=>createProbe(),/scoped test project key/);
   let calls=0;
@@ -14,7 +14,7 @@ test('key required; strict origin, bounded body, provider request contract, one 
     assert.equal(options.redirect,'error');
     const data=JSON.parse(options.body);assert.equal(data.session.model,'gpt-live-1.2');
     assert.equal(data.session.delegation.type,'client');assert.deepEqual(data.transport,{type:'webrtc',sdp:offer});
-    return new Response(JSON.stringify({session:{id:'fake'},transport:{sdp:'v=0\r\n'}}),{status:201});
+    return new Response(JSON.stringify({session:{id:'fake'},transport:{sdp:offer}}),{status:201});
   }});
   server.listen(port,'127.0.0.1');await once(server,'listening');
   try{
@@ -27,7 +27,7 @@ test('key required; strict origin, bounded body, provider request contract, one 
     assert.equal((await post({sdp:offer,model:'other'})).status,400);
     assert.equal((await post({sdp:offer+'X'.repeat(65536)})).status,413);
     assert.equal(calls,0);
-    const good=await post({sdp:offer});assert.equal(good.status,200);assert.deepEqual(await good.json(),{sdp:'v=0\r\n'});
+    const good=await post({sdp:offer});assert.equal(good.status,200);const accepted=await good.json();assert.equal(accepted.sdp,offer);assert.match(accepted.sessionToken,/^[0-9a-f]{48}$/);
     assert.equal((await post({sdp:offer})).status,409);assert.equal(calls,1);
   }finally{server.closeAllConnections();server.close();}
 });
@@ -59,13 +59,13 @@ test('Duo status reader is fixture by default, fixed loopback and minimal in con
 test('delegation lookup only after accepted session; strict input; dedupe; errors are sanitized',async()=>{
   const port=18767, base='http://127.0.0.1:'+port;
   let reads=0;
-  const server=createProbe({port,key:'synthetic',fetchImpl:async()=>Response.json({transport:{sdp:'v=0\r\n'}},{status:201}),duo:{mode:'fixture',read:async()=>{reads++;if(reads===2)throw Error('private diagnostic');return {source:'fixture',total:1,completed:0,active:1,waiting:0,failed:0,other:0};}}});
+  const server=createProbe({port,key:'synthetic',fetchImpl:async()=>Response.json({transport:{sdp:offer}},{status:201}),duo:{mode:'fixture',read:async()=>{reads++;if(reads===2)throw Error('private diagnostic');return {source:'fixture',total:1,completed:0,active:1,waiting:0,failed:0,other:0};}}});
   server.listen(port,'127.0.0.1');await once(server,'listening');
   try {
     const nonce=(await(await fetch(base)).text()).match(/name="probe-nonce" content="([^"]+)"/)[1];
-    const post=(path,body)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,'X-Probe-Nonce':nonce},body:JSON.stringify(body)});
+    let sessionToken='';const post=(path,body)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,'X-Probe-Nonce':nonce,'X-Probe-Session':sessionToken},body:JSON.stringify(body)});
     assert.equal((await post('/duo-status',{delegationId:'d1'})).status,409);
-    assert.equal((await post('/session',{sdp:offer})).status,200);
+    const accepted=await post('/session',{sdp:offer});assert.equal(accepted.status,200);sessionToken=(await accepted.json()).sessionToken;
     assert.equal((await post('/duo-status',{delegationId:'d1',projectID:'external'})).status,400);
     assert.equal((await post('/duo-status',{delegationId:'d1'})).status,200);
     assert.equal((await post('/duo-status',{delegationId:'d1'})).status,409);
@@ -100,14 +100,18 @@ test('browser transport event flow gates delegation, suppresses duplicate and dr
   const delayed=new Map();let clock=0;
   const timer=(fn,ms)=>{const id=++clock;delayed.set(id,{fn,ms});return id;};
   const takeDelay=async(ms)=>{const row=[...delayed].find(([,t])=>t.ms===ms);assert(row);delayed.delete(row[0]);return row[1].fn();};
-  const track={stop(){trackStops++;}};
-  const stream={getTracks:()=>[track]};
+  const mic={enabled:true,readyState:'live',stop(){trackStops++;}};
+  const camera={enabled:true,readyState:'live',stop(){trackStops++;}};
+  const stream={getTracks:()=>[mic],getAudioTracks:()=>[mic]};
+  const canvas={getTracks:()=>[camera],getVideoTracks:()=>[camera]};
   const elements=Object.fromEntries(['start','stop','status','change','evidence','card','audio'].map(id=>[id,{textContent:'',disabled:false}]));
-  elements.card.getContext=()=>({fillRect(){},fillText(){},drawImage(){draws++;}});elements.card.captureStream=()=>stream;
+  elements.card.getContext=()=>({fillRect(){},fillText(){},drawImage(){draws++;}});elements.card.captureStream=()=>canvas;
   elements.audio.pause=()=>{};elements.audio.play=async()=>{};
   class FakePC {
     constructor(){pc=this;this.iceGatheringState='complete';this.connectionState='connected';}
     addTrack(){}
+    addTransceiver(track,opts){assert.equal(opts.direction,'sendonly');return {currentDirection:'sendonly',sender:{track}};}
+    async getStats(){return new Map();}
     createDataChannel(){channel={readyState:'open',sent:[],send(v){this.sent.push(JSON.parse(v));},close(){this.readyState='closed';}};return channel;}
     async createOffer(){return {type:'offer',sdp:offer};}
     async setLocalDescription(v){this.localDescription=v;}
@@ -117,7 +121,8 @@ test('browser transport event flow gates delegation, suppresses duplicate and dr
   const ctx={document:{getElementById:id=>elements[id],querySelector:()=>({content:'nonce'})},
     window:{addEventListener(){}},Image:class{ constructor(){images.push(this);} },navigator:{mediaDevices:{getUserMedia:async()=>stream}},RTCPeerConnection:FakePC,
     AbortController,crypto:{randomUUID:()=> 'result-'+lookups},setTimeout:timer,clearTimeout:id=>delayed.delete(id),fetch:async(path,options)=>{
-      if(path==='/session')return {ok:true,json:async()=>({sdp:'v=0\r\n'})};
+      if(path==='/session')return {ok:true,json:async()=>({sdp:offer,sessionToken:'b'.repeat(48)})};
+      if(path==='/stop') return {ok:true};
       lookups++;abortSignal=options.signal;
       if(lookups===2)return new Promise(resolve=>{resolvePending=resolve;});
       return {ok:true,json:async()=>({source:'fixture',total:1,completed:0,active:1,waiting:0,failed:0,other:0})};
@@ -130,16 +135,21 @@ test('browser transport event flow gates delegation, suppresses duplicate and dr
   push({type:'session.started'});assert.equal(ctx.window.cubiqoAcceptNativeFrame('AAAA'),true);images[0].onload();assert.equal(draws,1);
   assert.equal(ctx.window.cubiqoAcceptNativeFrame('BBBB'),true);ctx.window.cubiqoEndNativeFrames();images[1].onload();assert.equal(draws,1);
   push(delegation('d1'));push(delegation('d1'));
-  await takeDelay(1500);assert.equal(lookups,1);assert.equal(channel.sent.length,1);
+  await new Promise(setImmediate);assert.equal(lookups,1);assert.equal(channel.sent.length,1);
   assert.match(channel.sent[0].content,/Simulated Duo fixture/);
   assert.equal(channel.sent[0].delegation_id,'d1');
   push({type:'session.commentary.appended',client_event_id:'result-1'});
   assert.match(elements.evidence.textContent,/acknowledged results: 1/);
-  push(delegation('d2'));const pending=takeDelay(1500);
+  push(delegation('d2'));
   assert.equal(lookups,2);elements.stop.onclick();assert.equal(abortSignal.aborted,true);
   assert.equal(ctx.window.cubiqoAcceptNativeFrame('CCCC'),false);
   resolvePending({ok:true,json:async()=>({source:'duo',total:1,completed:1,active:0,waiting:0,failed:0,other:0})});
-  await pending;assert.equal(channel.sent.length,1);assert.equal(trackStops,2);assert.equal(pc.connectionState,'closed');
+  await new Promise(setImmediate);
+  assert.equal(channel.sent.length,2);assert.equal(channel.sent[1].type,'session.close');
+  assert.equal(trackStops,2);assert.equal(ctx.window.cubiqoLiveState(),'stopped');
+  assert.equal(pc.connectionState,'connected');
+  push({type:'session.closed',usage:{seconds:3}});
+  assert.equal(pc.connectionState,'closed');assert.match(elements.evidence.textContent,/reported provider seconds: 3/);
 });
 
 test('native fixture policy rejects external, arbitrary, resume and unverified outcome',async()=>{
@@ -155,18 +165,132 @@ test('native fixture policy rejects external, arbitrary, resume and unverified o
 });
 test('fixture dispatch requires accepted Live session, configured local mode, explicit confirmation and only one attempt',async()=>{
   const port=18768,base='http://127.0.0.1:'+port;let executions=0;
-  const server=createProbe({port,key:'fake',fetchImpl:async()=>Response.json({transport:{sdp:'v=0\r\n'}},{status:201}),
+  const server=createProbe({port,key:'fake',fetchImpl:async()=>Response.json({transport:{sdp:offer}},{status:201}),
     duo:{mode:'local-duo',read:async()=>({source:'duo'}),execute:async()=>{executions++;return {status:'verified',artifactVerified:true};}}});
   server.listen(port,'127.0.0.1');await once(server,'listening');
   try{
     const html=await(await fetch(base)).text();assert(html.includes('data-mode="enabled"'));const nonce=html.match(/name="probe-nonce" content="([^"]+)"/)[1];
-    const post=(path,body)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,'X-Probe-Nonce':nonce},body:JSON.stringify(body)});
+    let sessionToken='';const post=(path,body)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,'X-Probe-Nonce':nonce,'X-Probe-Session':sessionToken},body:JSON.stringify(body)});
     const confirm={confirm:'run-one-internal-fixture'};
     assert.equal((await post('/duo-execute',confirm)).status,409);
-    assert.equal((await post('/session',{sdp:offer})).status,200);
+    const accepted=await post('/session',{sdp:offer});assert.equal(accepted.status,200);sessionToken=(await accepted.json()).sessionToken;
     assert.equal((await post('/duo-execute',{...confirm,taskId:'arbitrary'})).status,400);
     assert.deepEqual(await(await post('/duo-execute',confirm)).json(),{status:'verified',artifactVerified:true});
     assert.equal((await post('/duo-execute',confirm)).status,409);
     assert.equal(executions,1);
   }finally{server.closeAllConnections();server.close();}
+});
+
+
+test('server rejects WebRTC offers lacking a live audio, H.264 video or data channel, before billing',async()=>{
+  const port=18769, base='http://127.0.0.1:'+port;
+  let calls=0;
+  const server=createProbe({key:'test',port,fetchImpl:async()=>{calls++;throw Error();}});
+  server.listen(port,'127.0.0.1');await once(server,'listening');
+  try {
+    const nonce=(await(await fetch(base)).text()).match(/name="probe-nonce" content="([^"]+)"/)[1];
+    for(const sdp of [offer.replace('audio 9','audio 0'),offer.replace('H264','VP8'),offer.replace('video 9','video 0'),offer.replace('application 9','application 0')]){
+      const r=await fetch(base+'/session',{method:'POST',headers:{'Content-Type':'application/json',Origin:base,'X-Probe-Nonce':nonce},body:JSON.stringify({sdp})});
+      assert.equal(r.status,400);
+    }
+    assert.equal(calls,0);
+  }finally{server.closeAllConnections();server.close();}
+});
+
+test('a session capability is required beyond page nonce and is revoked by STOP or expiration',async()=>{
+  for (const method of ['stop','expire']) {
+    const port=method==='stop'?18770:18771, base='http://127.0.0.1:'+port;
+    let now=0,calls=0,release;
+    const server=createProbe({port,key:'fake',now:()=>now,
+      fetchImpl:async()=>Response.json({transport:{sdp:offer}},{status:201}),
+      duo:{mode:'local-duo',execute:async()=>{calls++;return {status:'verified',artifactVerified:true};},
+        read:async()=>new Promise(resolve=>{release=resolve;})}});
+    server.listen(port,'127.0.0.1');await once(server,'listening');
+    try {
+      const nonce=(await(await fetch(base)).text()).match(/name="probe-nonce" content="([^"]+)"/)[1];
+      const post=(path,body,token='')=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,'X-Probe-Nonce':nonce,'X-Probe-Session':token},body:JSON.stringify(body)});
+      const token=(await(await post('/session',{sdp:offer})).json()).sessionToken;
+      assert(!(await(await fetch(base)).text()).includes(token));
+      const confirm={confirm:'run-one-internal-fixture'};
+      assert.equal((await post('/duo-execute',confirm)).status,403);
+      assert.equal((await post('/duo-execute',confirm,'c'.repeat(48))).status,403);
+      assert.equal((await post('/stop',{},'c'.repeat(48))).status,403);
+      const inProgress=post('/duo-status',{delegationId:'working'},token);
+      for(let i=0;i<100 && !release;i++) await new Promise(r=>setTimeout(r,3));
+      assert.ok(release);
+      if(method==='stop')assert.equal((await post('/stop',{},token)).status,200);
+      else now=60_000;
+      release({source:'duo',total:0});
+      assert.equal((await inProgress).status,409);
+      assert.equal((await post('/duo-execute',confirm,token)).status,409);
+      assert.equal((await post('/duo-status',{delegationId:'again'},token)).status,409);
+      assert.equal(calls,0);
+    }finally{server.closeAllConnections();server.close();}
+  }
+});
+
+test('Duo executor forwards only the local-configured project and confirmation',async()=>{
+  const projectID='12345678-1234-1234-1234-123456789abc';
+  const reader=createDuoStatusReader({projectID,accessToken:'fake',executionEnabled:true,fetchImpl:async(url,options)=>{
+    assert.equal(url,'http://127.0.0.1:3000/api/duo/runtime-execute');
+    assert.equal(options.redirect,'error');
+    assert.deepEqual(JSON.parse(options.body),{confirm:'run-one-internal-fixture',projectID});
+    return Response.json({status:'verified',artifactVerified:true,internalNote:'never forward'});
+  }});
+  assert.deepEqual(await reader.execute(),{status:'verified',artifactVerified:true});
+});
+
+test('media revocation immediately stops tracks, disconnects on timeout and rejects late frames',async()=>{
+  const {runInNewContext}=await import('node:vm');
+  const {readFile}=await import('node:fs/promises');
+  const code=await readFile(new URL('./client.js',import.meta.url),'utf8');
+  let pc,channel,closed=0,mediaStops=0,revoke=0,admit,stopTimer;
+  const audio={enabled:true,readyState:'live',stop(){mediaStops++;}};
+  const video={enabled:true,readyState:'live',stop(){mediaStops++;}};
+  const elements=Object.fromEntries(['start','stop','mute','status','change','evidence','card','audio','finalization','transport'].map(id=>[id,{textContent:'',disabled:false}]));
+  const invoke=()=>new Promise(setImmediate);
+  elements.audio.pause=()=>{};
+  elements.card.getContext=()=>({fillRect(){},fillText(){}});
+  elements.card.captureStream=()=>({getTracks:()=>[video],getVideoTracks:()=>[video]});
+  class FakePC {
+    constructor(){pc=this;this.iceGatheringState='complete';}
+    addTrack(){}
+    addTransceiver(track){return {currentDirection:'sendonly',sender:{track}};}
+    createDataChannel(){channel={readyState:'open',sent:[],send(s){this.sent.push(JSON.parse(s));},close(){this.readyState='closed';}};return channel;}
+    async createOffer(){return {type:'offer',sdp:offer};}
+    async setLocalDescription(v){this.localDescription=v;}
+    async setRemoteDescription(v){this.remoteDescription=v;}
+    async getStats(){return new Map([['sample',{type:'outbound-rtp',kind:'video',bytesSent:7234}]]);}
+    close(){closed++;}
+  }
+  const ctx={document:{getElementById:id=>elements[id],querySelector:()=>({content:'nonce'})},window:{addEventListener(){}},
+    navigator:{mediaDevices:{getUserMedia:async()=>new Promise(resolve=>{admit=resolve;})}},RTCPeerConnection:FakePC,
+    AbortController,clearTimeout(){},setTimeout(fn,ms){if(ms===1500)stopTimer=fn;},
+    fetch:async(path,opts)=>{
+      if(path==='/stop'){assert.equal(opts.headers['X-Probe-Session'],'a'.repeat(48));revoke++;return {};}
+      assert.equal(path,'/session');return {ok:true,json:async()=>({sdp:offer,sessionToken:'a'.repeat(48)})};
+    }};
+  runInNewContext(code,ctx);
+  assert.equal(ctx.window.cubiqoLiveState(),'idle');
+  const initial=elements.start.onclick();
+  assert.equal(ctx.window.cubiqoLiveState(),'connecting');
+  admit({getAudioTracks:()=>[audio],getTracks:()=>[audio]});
+  await initial;
+  channel.onmessage({data:JSON.stringify({type:'session.started'})});
+  await invoke();
+  assert.equal(ctx.window.cubiqoLiveState(),'active');
+  assert.equal(ctx.window.cubiqoLiveCanShare(),true);
+  assert.match(elements.transport.textContent,/video sent 7234/);
+  elements.mute.onclick();assert.equal(audio.enabled,false);
+  elements.mute.onclick();assert.equal(audio.enabled,true);
+  audio.onended();
+  assert.equal(ctx.window.cubiqoLiveState(),'failed');
+  assert.equal(mediaStops,2);assert.equal(revoke,1);
+  assert.equal(ctx.window.cubiqoLiveCanShare(),false);
+  assert.equal(ctx.window.cubiqoAcceptNativeFrame('AAAA'),false);
+  assert.equal(channel.sent[0].type,'session.close');
+  assert.equal(closed,0);stopTimer();assert.equal(closed,1);
+  assert.match(elements.finalization.textContent,/unconfirmed/);
+  assert.equal(pc.remoteDescription.type,'answer');
+  ctx.window.cubiqoStop();assert.equal(mediaStops,2);
 });

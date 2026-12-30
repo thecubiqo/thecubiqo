@@ -1,6 +1,35 @@
 import XCTest
 @testable import CubiqoRuntimeCore
 
+/// Arm the *next* independent read only, after the initial observation.
+private final class PreflightFixture: SyntheticFixtureDriver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = ""
+    private var nextRead: (@Sendable () -> Void)?
+    private var writes = 0
+    var writeCount: Int { lock.withLock { writes } }
+
+    func onNextRead(_ hook: @escaping @Sendable () -> Void) {
+        lock.withLock { nextRead = hook }
+    }
+
+    func readValue() throws -> String {
+        let hook = lock.withLock {
+            defer { nextRead = nil }
+            return nextRead
+        }
+        hook?()
+        return lock.withLock { value }
+    }
+
+    func setValue(_ value: String) throws {
+        lock.withLock {
+            writes += 1
+            self.value = value
+        }
+    }
+}
+
 final class FixtureRuntimeTests: XCTestCase {
     private func request(_ lease: FixtureLease, _ observation: FixtureObservation,
                          actionID: UUID = UUID(), key: String = UUID().uuidString,
@@ -94,6 +123,66 @@ final class FixtureRuntimeTests: XCTestCase {
         XCTAssertEqual(expired.reason, .expiredLease)
     }
 
+    func testCommandExpiresDuringPreflightRead() async throws {
+        let driver = PreflightFixture()
+        let runtime = FixtureRuntime(driver: driver)
+        let lease = await runtime.authorizeSyntheticFixture()
+        let obs = try await runtime.observe()
+        driver.onNextRead { Thread.sleep(forTimeInterval: 0.15) }
+        let command = request(lease, obs, expiry: Date().addingTimeInterval(0.1))
+        let result = await runtime.apply(command)
+        XCTAssertEqual(result.status, .rejected)
+        XCTAssertEqual(result.reason, .expiredCommand)
+        XCTAssertNil(result.observedAfterID)
+        XCTAssertEqual(driver.writeCount, 0)
+        let next = try await runtime.observe()
+        let retry = await runtime.apply(request(lease, next, key: command.idempotencyKey))
+        XCTAssertEqual(retry.reason, .duplicate)
+    }
+
+    func testObservationExpiresDuringPreflightRead() async throws {
+        let driver = PreflightFixture()
+        let runtime = FixtureRuntime(driver: driver, freshness: .milliseconds(100))
+        let lease = await runtime.authorizeSyntheticFixture()
+        let obs = try await runtime.observe()
+        driver.onNextRead { Thread.sleep(forTimeInterval: 0.15) }
+        let result = await runtime.apply(request(lease, obs))
+        XCTAssertEqual(result.status, .rejected)
+        XCTAssertEqual(result.reason, .staleObservation)
+        XCTAssertEqual(driver.writeCount, 0)
+        let fresh = try await runtime.observe()
+        let recovered = await runtime.apply(request(lease, fresh))
+        XCTAssertEqual(recovered.status, .verified)
+    }
+
+    func testLeaseExpiresDuringPreflightReadAndRevokes() async throws {
+        let driver = PreflightFixture()
+        let runtime = FixtureRuntime(driver: driver, leaseDuration: .milliseconds(100))
+        let lease = await runtime.authorizeSyntheticFixture()
+        let obs = try await runtime.observe()
+        driver.onNextRead { Thread.sleep(forTimeInterval: 0.15) }
+        let result = await runtime.apply(request(lease, obs))
+        XCTAssertEqual(result.status, .rejected)
+        XCTAssertEqual(result.reason, .expiredLease)
+        XCTAssertEqual(driver.writeCount, 0)
+        let next = await runtime.apply(request(lease, obs))
+        XCTAssertEqual(next.reason, .noLease)
+    }
+
+    func testStopDuringPreflightReadPreventsWrite() async throws {
+        let driver = PreflightFixture()
+        let runtime = FixtureRuntime(driver: driver)
+        let lease = await runtime.authorizeSyntheticFixture()
+        let obs = try await runtime.observe()
+        driver.onNextRead { runtime.requestStop() }
+        let result = await runtime.apply(request(lease, obs))
+        XCTAssertEqual(result.status, .rejected)
+        XCTAssertEqual(result.reason, .stopped)
+        XCTAssertEqual(driver.writeCount, 0)
+        let next = await runtime.apply(request(lease, obs))
+        XCTAssertEqual(next.reason, .noLease)
+    }
+
     func testConcurrentCommandsOneWriter() async throws {
         let runtime = FixtureRuntime()
         let lease = await runtime.authorizeSyntheticFixture()
@@ -105,6 +194,9 @@ final class FixtureRuntimeTests: XCTestCase {
         let results = await [first, second]
         XCTAssertEqual(results.filter { $0.status == .verified }.count, 1)
         XCTAssertEqual(results.filter { $0.reason == .staleObservation }.count, 1)
+        let winner = try XCTUnwrap(results.first { $0.status == .verified })
+        let actual = try await runtime.observe()
+        XCTAssertEqual(actual.value, winner.actionID == a.actionID ? a.value : b.value)
     }
 
     func testWrongResultIsUnknownAndRevokes() async throws {
