@@ -20,3 +20,10 @@ No software was installed or launched and no OS media permissions were modified.
 - Native CI passed build, fixture smoke and full XCTest: https://github.com/thecubiqo/thecubiqo/actions/runs/52761550657.
 - Web regression passed install, existing tests, typecheck and build: https://github.com/thecubiqo/thecubiqo/actions/runs/52761550549.
 - Added a standalone, manually initiated localhost GPT-Live-1.2 WebRTC diagnostic. It offers microphone plus synthetic canvas video, fixed mock delegation result, one session attempt and local 60-second cutoff; no real desktop capture or actions. Node contract tests (mock upstream only) passed 2/2 locally. Live provider proof remains BLOCKED pending scoped test project access and explicit media consent. See `apps/macos/provider-probe/README.md`.
+
+
+## Own-app OS AX proof checkpoint
+
+- Previous provider-probe commit web CI (including mock probe tests) passed: https://github.com/thecubiqo/thecubiqo/actions/runs/52762337271. Native run for that commit was cancelled before executing any steps: https://github.com/thecubiqo/thecubiqo/actions/runs/52762337281; preceding native full XCTest remained green.
+- Added manual native own-app real AX code path. The sole write eligibility is exact bundle/PID/unique window/element ID/role and fixed synthetic A/B value. OS trust checked; independently resolved after write; unknown results not retried. No network, model, other app or arbitrary payload path.
+- On connected Mac: fresh isolated branch clone, native build, existing smoke and app bundle plist passed. The smoke still covers the in-memory fixture only. Actual GUI launch, AX calls, permission denial/revocation, real screen and mic or live provider test were not run. No OS permission changed. Actual real AX acceptance BLOCKED pending user-granted access and a manual test. A stop cannot preempt a previously admitted OS IPC call.

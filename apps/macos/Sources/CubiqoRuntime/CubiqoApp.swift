@@ -8,7 +8,7 @@ struct CubiqoRuntimeApp: App {
     var body: some Scene {
         WindowGroup("Cubiqo Phase 0") {
             RuntimeView()
-                .frame(minWidth: 550, minHeight: 600)
+                .frame(minWidth: 550, minHeight: 740)
         }
     }
 }
@@ -30,7 +30,7 @@ struct RuntimeView: View {
                     .keyboardShortcut(.escape, modifiers: [])
                     .buttonStyle(.borderedProminent).tint(.red)
             }
-            Text("No model provider connected. No desktop input or recording.").font(.callout)
+            Text("No model provider connected. No external desktop input or recording.").font(.callout)
             GroupBox("Conversation lane — simulated text") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(state.response).foregroundStyle(.secondary)
@@ -56,6 +56,14 @@ struct RuntimeView: View {
                         Button("Apply and verify") { state.apply() }.disabled(state.busy || !state.authorized)
                     }
                     Text(state.actionStatus).foregroundStyle(.secondary)
+                }.padding(4)
+            }
+            GroupBox("Manual OS accessibility proof") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Own-app test field only; no external desktop control.")
+                    AXFixtureField().frame(height: 24)
+                    Button("Run one AX fixture trial") { state.axTrial.run() }.disabled(state.axTrial.running)
+                    Text(state.axTrial.status).font(.caption).foregroundStyle(.secondary)
                 }.padding(4)
             }
             GroupBox("Read-only perception") {
@@ -89,6 +97,8 @@ final class DemoViewModel: ObservableObject {
     private var actionWork: Task<Void, Never>?
     private var generation: UInt64 = 0
     let preview = PreviewController()
+    let axTrial = AXTrialController()
+    private var axSubscription: AnyCancellable?
     private var previewSubscription: AnyCancellable?
 
     @Published var question = ""
@@ -101,6 +111,7 @@ final class DemoViewModel: ObservableObject {
     @Published var busy = false
 
     init() {
+        axSubscription = axTrial.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         previewSubscription = preview.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
@@ -178,6 +189,7 @@ final class DemoViewModel: ObservableObject {
     }
 
     func stop() {
+        axTrial.stop()
         runtime.requestStop()
         generation &+= 1
         work?.cancel()
