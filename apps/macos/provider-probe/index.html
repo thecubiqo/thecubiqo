@@ -18,7 +18,7 @@
 <body data-research="RESEARCH_MODE">
 <section class="fixture">
   <h1>GPT-Live provider test</h1>
-  <p>One billable session, manual start only. Sends your microphone and a generated test card, never your camera. The native Mac app may separately share a dedicated synthetic window for 15 seconds if you explicitly start that control. Use synthetic test phrases only. The local cutoff is 60 seconds. This harness saves no recordings or transcripts. Provider retention and billing depend on your test project.</p>
+  <p>One billable session, manual start only. Sends your microphone and a generated test card, never your camera. The native Mac app may separately share a dedicated synthetic window for 15 seconds if you explicitly start that control. Use synthetic test phrases only. The local cutoff is FIXTURE_LIMIT seconds. This harness saves no recordings or transcripts. Provider retention and billing depend on your test project.</p>
   <p>DUO_MODE</p>
 </section>
 <section class="research">
@@ -30,7 +30,7 @@
 <button id="stop" disabled>Stop / disconnect</button>
 <button id="mute" disabled>Mute microphone</button>
 <button id="change" class="fixture" disabled>Change test card</button>
-<button id="execute" data-mode="EXECUTION_MODE" hidden disabled>Run one internal Duo fixture task (billable test)</button>
+<button id="execute" data-mode="EXECUTION_MODE" hidden disabled>EXECUTION_LABEL</button>
 <p id="execution-status" role="status"></p>
 <p id="status" role="status">Not started</p>
 <p id="mic-status"></p><p id="finalization"></p>

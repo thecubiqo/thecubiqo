@@ -140,3 +140,14 @@ end
 $$;
 revoke execute on function public.native_research_lifecycle(uuid,uuid,uuid,uuid,text,text,text,integer) from public,anon,authenticated;
 grant execute on function public.native_research_lifecycle(uuid,uuid,uuid,uuid,text,text,text,integer) to service_role;
+
+-- Additional minimal shape for the approved-plan coordinator test. This is
+-- not the production schema/migration chain or an actual worker fixture.
+alter table public.duo_projects add column updated_at timestamptz not null default now();
+alter table public.duo_tasks add column description text default '', add column preferred_route text,
+  add column route_preference text[], add column attempts integer not null default 0,
+  add column evidence jsonb not null default '{}';
+alter table public.duo_task_edges add column edge_type text not null default 'blocks';
+alter table public.agent_job_queue add column project_id uuid references public.duo_projects(id),
+  add column state text, add column status text;
+alter table public.duo_approvals add column project_id uuid references public.duo_projects(id);

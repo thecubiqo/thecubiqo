@@ -178,3 +178,31 @@ blindly. A committed completed record cannot be reverted by STOP.
 Existing manual publication, generic cloud planning, project cost, approvals
 and worker queues remain separate. This is narrow lifecycle orchestration,
 not the full general-purpose Duo execution or shared billing workflow.
+
+### Approved multi-step Duo plan mode (development-only)
+
+This is a new, separately gated bridge to the existing `executeTask` Duo
+worker, not a replacement planner. On a **disposable loopback database with
+the full application schema**, use the existing project planner and plan
+review UI, then prepare an already approved dedicated fixture project and
+1–3 internal API-route tasks marked `metadata.native_runtime_plan_test=true`
+on the project and all tasks. Every task must be low risk, no connector,
+no approval requirement, no prior attempt, and have a consistent acyclic graph.
+Set `CUBIQO_NATIVE_DUO_PLAN_TEST_ENABLED=true`, fixed test project UUID, and
+the normal test flags and scoped test credentials. **Disable all other Duo
+workers, cron and general queue consumers for this fixture**. The normal
+launcher clears this flag; never enable it against a shared or hosted DB.
+
+The Live panel exposes an explicit run button. One permanent project claim
+prevents native duplicate dispatch. It executes eligible tasks in dependency
+order, verifies the actual saved artifact, reported cost and task status
+before continuing, and stops on a missing dependency, approval, uncertain
+result, unexpected task/route, or budget estimate. Existing plan review and
+worker approvals are not bypassed. Cancel requests stop local dispatch when
+observed; an admitted provider request may still execute. The existing budget
+is an estimate and not a provider invoice or hard spend cap.
+The plan runs for up to three tasks; general desktop/connector actions are
+deliberately excluded. CI exercises the coordinator with a simulated worker,
+including actual isolated database claim, readback and graph order. Real
+worker execution, full product schema and model credentials remain separate
+acceptance gates.

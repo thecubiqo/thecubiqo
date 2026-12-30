@@ -260,3 +260,44 @@ assert.equal(result(await admin.rpc('native_research_lifecycle',{...rpcArgs,p_ac
   p_markdown:a.markdown,p_sha:a.sha256,p_count:2}),'Deny late completion').status,'rejected');
 assert.equal(result(await admin.from('duo_artifacts').select('id').eq('task_id',abandonedTask),'Inspect abandoned artifacts').length,0);
 console.log('PASS: service-only lifecycle RPC; failed task cannot publish late');
+
+// Real database readback and claim with a simulated existing worker. The
+// actual worker/model path still requires credentials and full app schema.
+const {runNativeApprovedPlan}=await import('../../../../src/lib/duo/native-approved-plan.mjs');
+const planID=randomUUID(), firstID=randomUUID(), secondID=randomUUID();
+const planMarker={native_runtime_plan_test:true};
+result(await admin.from('duo_projects').insert({id:planID,user_id:owner.id,title:'Approved internal plan fixture',
+  status:'active',metadata:planMarker,budget_gate_gbp:.15}),'Seed approved plan');
+const planTask=(id,deps,status)=>({id,project_id:planID,user_id:owner.id,trace_id:randomUUID(),title:'Prepare internal note',
+  description:'Draft an internal analysis',status,risk_level:'low',metadata:planMarker,approval_required:false,dependencies:deps,route_preference:['api']});
+result(await admin.from('duo_tasks').insert([planTask(firstID,[],'ready'),planTask(secondID,[firstID],'pending')]),'Seed plan tasks');
+result(await admin.from('duo_task_edges').insert({project_id:planID,from_task_id:firstID,to_task_id:secondID,edge_type:'blocks'}),'Seed plan dependency');
+const calls=[];
+const planServices={env:{NODE_ENV:'development',CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',CUBIQO_NATIVE_DUO_PLAN_TEST_ENABLED:'true',
+  CUBIQO_DUO_TEST_PROJECT_ID:planID,ANTHROPIC_API_KEY:'synthetic'},supabaseUrl:url,
+  requireApiUser:async request=>{
+    const token=request.headers.get('authorization')?.replace(/^Bearer /,'');
+    const user=await admin.auth.getUser(token);
+    return user.error||!user.data.user?{error:new Response(null,{status:401})}:{user:user.data.user,supabase:admin};
+  },
+  executeTask:async(_auth,id)=>{
+    calls.push(id);
+    const t=result(await admin.from('duo_tasks').select('trace_id').eq('id',id).single(),'Read plan task');
+    const artifactID=randomUUID();
+    result(await admin.from('duo_artifacts').insert({id:artifactID,user_id:owner.id,project_id:planID,task_id:id,trace_id:t.trace_id,
+      artifact_type:'deliverable',title:'Fixture note',content:'Synthetic verified output',metadata:{route:'api'}}),'Write plan artifact');
+    result(await admin.from('duo_tasks').update({status:'completed',attempts:1,evidence:{artifactId:artifactID,costGbp:.02}}).eq('id',id),'Complete fixture plan task');
+    result(await admin.from('duo_projects').update({api_cost_gbp:calls.length*.02}).eq('id',planID),'Record fixture plan cost');
+    if(id===firstID)result(await admin.from('duo_tasks').update({status:'ready'}).eq('id',secondID),'Unblock fixture task');
+    return {status:'completed',taskId:id};
+  }};
+const planPost=(token=owner.token)=>runNativeApprovedPlan(new Request('http://127.0.0.1/api/duo/runtime-plan',{method:'POST',
+  headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({projectID:planID,confirm:'run-approved-test-plan'})}),planServices);
+assert.equal((await planPost(other.token)).status,503); // owner row is absent, fails closed before dispatch
+const planResponse=await planPost();assert.equal(planResponse.status,200);
+assert.deepEqual(await planResponse.json(),{status:'verified',artifactVerified:true,completed:2});
+assert.deepEqual(calls,[firstID,secondID]);
+assert.equal((await planPost()).status,409);
+const planArtifacts=result(await admin.from('duo_artifacts').select('id').eq('project_id',planID),'Read plan artifacts');
+assert.equal(planArtifacts.length,2);
+console.log('PASS: approved plan coordinator real database claim, dependency order, exact artifacts and cost readback; worker simulated');

@@ -13,7 +13,7 @@ const app = spawn(process.execPath, [require.resolve('next/dist/bin/next'), 'sta
   env: {
     PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV:'production',
     NEXT_TELEMETRY_DISABLED:'1', CUBIQO_NATIVE_DUO_TEST_ENABLED:'true',
-    CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED:'true', CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true', CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED:'true'
+    CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED:'true', CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED:'true', CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED:'true', CUBIQO_NATIVE_DUO_PLAN_TEST_ENABLED:'true'
   }
 });
 const ended = once(app, 'exit');
@@ -34,6 +34,7 @@ try {
     }
   }
   await disabled('runtime-execute', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  await disabled('runtime-plan', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
   await disabled('runtime-research', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
 } finally {
   if (app.exitCode === null) app.kill('SIGTERM');

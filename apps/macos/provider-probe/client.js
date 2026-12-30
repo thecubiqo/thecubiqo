@@ -5,8 +5,9 @@ const execButton = $('execute');
 const executionStatus = $('execution-status');
 const abort = new AbortController();
 const sent = new Set(), seen = new Set();
+const planMode = execButton?.dataset.mode === 'plan';
 const researchMode = document.body?.dataset.research === 'enabled';
-const limitSeconds = researchMode ? 300 : 60;
+const limitSeconds = researchMode || planMode ? 300 : 60;
 window.cubiqoLiveLimitSeconds = () => limitSeconds;
 let pc, events, mic, stream, timer, finalizeTimer, statsTimer, video, sessionToken;
 let state = 'idle', card = 0, nativeFrameEpoch = 0, nativeDraws = 0, staleTimer, refreshTimer;
@@ -120,22 +121,22 @@ if ($('mute')) $('mute').onclick = () => {
   $('mute').textContent = track.enabled ? 'Mute microphone' : 'Unmute microphone';
   describe('mic-status',track.enabled ? 'Microphone enabled.' : 'Muted. Device remains open until Stop.');
 };
-if (execButton?.dataset.mode === 'enabled') {
+if (execButton?.dataset.mode === 'enabled' || planMode) {
   execButton.hidden = false;
-  execButton.onclick = async () => {
-    if (!active() || attempted) return;
+  execButton.onclick = async event => {
+    if (!active() || attempted || (planMode && event?.isTrusted!==true)) return;
     attempted = pendingExecution = true;
     execButton.disabled = true;
     // Drop any pre-dispatch status snapshot, even if its response arrives later.
     lookupVersion++;
-    executionStatus.textContent = 'Requesting one internal test task. Disconnect cannot cancel a server run already underway.';
+    executionStatus.textContent = planMode ? 'Running up to three approved internal tasks. Disconnect may not cancel a server run already underway.' : 'Requesting one internal test task. Disconnect cannot cancel a server run already underway.';
     try {
-      const response = await post('/duo-execute',{confirm:'run-one-internal-fixture'});
+      const response = await post('/duo-execute',{confirm:planMode?'run-approved-test-plan':'run-one-internal-fixture'});
       const result = await response.json();
       if (!active()) return;
       lookupVersion++;
       const verified = response.ok && result.status==='verified' && result.artifactVerified===true;
-      executionStatus.textContent = verified ? 'Duo verified the test artifact. Ask for an updated project status.' :
+      executionStatus.textContent = verified ? (planMode?'Duo verified '+result.completed+' completed internal tasks.':'Duo verified the test artifact. Ask for an updated project status.') :
         'Execution unverified. Inspect the test board before retrying.';
     } catch {
       if (active()) executionStatus.textContent = 'Execution unverified. Inspect the test board. No automatic retry.';
@@ -425,7 +426,7 @@ function handleEvent({data}) {
     state = 'active';
     $('change').disabled = !window.cubiqoLiveCanShare();
     if ($('mute')) $('mute').disabled = false;
-    if (execButton?.dataset.mode === 'enabled') execButton.disabled = attempted;
+    if ((execButton?.dataset.mode === 'enabled' || planMode)) execButton.disabled = attempted;
     research?.ready();
     describe('status',researchMode ? 'Live research connected. Speak a command or enter a topic.' :
       window.cubiqoLiveCanShare() ? 'Live session started. Speak a synthetic test phrase.' :

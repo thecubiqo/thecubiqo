@@ -88,7 +88,9 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
           .replace('RESEARCH_MODE',research ? 'enabled' : 'disabled')
           .replace('LIFECYCLE_NOTICE',lifecycle ? 'This isolated Duo task is marked running before research starts. Publishing the verified report completes the task; stopping before publication attempts to mark it failed. No research topic is sent to Duo before publication.' : '')
           .replace('PUBLICATION_OUTCOME',lifecycle ? 'Publishing completes the dedicated test task.' : 'The task stays open.')
-          .replace('EXECUTION_MODE',!research && duo.execute ? 'enabled' : 'disabled')
+          .replace('EXECUTION_MODE',!research && duo.execute ? (duo.planEnabled?'plan':'enabled') : 'disabled')
+          .replace('EXECUTION_LABEL',duo.planEnabled?'Run approved isolated Duo plan (billable; up to 3 internal tasks)':'Run one internal Duo fixture task (billable test)')
+          .replace('FIXTURE_LIMIT',duo.planEnabled?'300':'60')
           .replace('DUO_MODE',duo.mode === 'local-duo' ? 'Authorized local test Duo project aggregate counts will be shared with the provider when a status delegation runs.' : 'Synthetic Duo counts only; no project database accessed.'),'text/html; charset=utf-8');
       }
       if (req.method === 'GET' && req.url === '/client.js') return send(res,200,await readFile(new URL('./client.js',import.meta.url),'utf8'),'text/javascript; charset=utf-8');
@@ -202,16 +204,17 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
       if (research && req.url.startsWith('/duo-')) return send(res,409,{error:'fixture_disabled'});
       if (req.url === '/duo-execute') {
         if (duo.mode!=='local-duo'||typeof duo.execute!=='function') return send(res,409,{error:'execution_disabled'});
-        if (!data||Object.keys(data).length!==1||data.confirm!=='run-one-internal-fixture') return send(res,400,{error:'explicit_confirmation_required'});
+        if (!data||Object.keys(data).length!==1||data.confirm!==(duo.planEnabled?'run-approved-test-plan':'run-one-internal-fixture')) return send(res,400,{error:'explicit_confirmation_required'});
         if(executionAttempted)return send(res,409,{error:'execution_already_attempted'});
         executionAttempted=true;
         try {
           // An admitted server-side operation may continue after disconnect.
           // Never start it twice or report its result to a revoked session.
-          const result = await duo.execute();
+          const result = await duo.execute(duo.planEnabled?stopped.signal:undefined);
           if (!isActive()) return send(res,409,{error:'session_inactive'});
           if (result?.status !== 'verified' || result.artifactVerified !== true) throw new Error();
-          return send(res,200,{status:'verified',artifactVerified:true});
+          if(duo.planEnabled&&(!Number.isSafeInteger(result.completed)||result.completed<1||result.completed>3))throw Error();
+          return send(res,200,{status:'verified',artifactVerified:true,...(duo.planEnabled?{completed:result.completed}:{})});
         } catch { return send(res,502,{error:'execution_unverified_no_retry'}); }
       }
       if (req.url === '/duo-status') {
@@ -232,7 +235,7 @@ export function createProbe({ key, port = 8765, fetchImpl = fetch, duo = createD
         return send(res,400,{error:'invalid_offer'});
       if (attempted) return send(res,409,{error:'one_attempt_per_process'});
       attempted = true; // consumed even on timeout: never blindly retry a billable request
-      const limit = research ? 300_000 : 60_000;
+      const limit = research || duo.planEnabled ? 300_000 : 60_000;
       deadline = now() + limit;
       expiry = setTimeout(revoke,limit);
       expiry.unref();
@@ -264,7 +267,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     research = await createResearchBroker({worker:runResearch,autoWord:true});
   }
   const server = createProbe({key:process.env.CUBIQO_LIVE_TEST_KEY,research,publishResearch,duo:research ? undefined :
-    createDuoStatusReader({projectID:process.env.CUBIQO_DUO_TEST_PROJECT_ID,accessToken:process.env.CUBIQO_DUO_TEST_ACCESS_TOKEN,executionEnabled:process.env.CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED==='true'})});
+    createDuoStatusReader({projectID:process.env.CUBIQO_DUO_TEST_PROJECT_ID,accessToken:process.env.CUBIQO_DUO_TEST_ACCESS_TOKEN,executionEnabled:process.env.CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED==='true',planEnabled:process.env.CUBIQO_NATIVE_DUO_PLAN_TEST_ENABLED==='true'})});
   if (research) {
     const shutdown = async () => {
       server.close();

@@ -25,7 +25,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 # Refuse to inherit credentials or enables from an unrelated shell.
 unset CUBIQO_LIVE_TEST_KEY CUBIQO_RESEARCH_TEST_KEY CUBIQO_DUO_TEST_ACCESS_TOKEN
 unset CUBIQO_DUO_TEST_PROJECT_ID CUBIQO_DUO_TEST_TASK_ID
-unset CUBIQO_NATIVE_DUO_TEST_ENABLED CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED
+unset CUBIQO_NATIVE_DUO_TEST_ENABLED CUBIQO_NATIVE_DUO_EXEC_TEST_ENABLED CUBIQO_NATIVE_DUO_RESEARCH_TEST_ENABLED CUBIQO_NATIVE_DUO_RESEARCH_LIFECYCLE_TEST_ENABLED CUBIQO_NATIVE_DUO_PLAN_TEST_ENABLED
 printf 'One metered development test. No keys are written to disk or included in command arguments.\n'
 printf 'Use scoped, non-production credentials and a public research topic only.\n'
 read -r -s -p 'OpenAI Live test key: ' CUBIQO_LIVE_TEST_KEY
