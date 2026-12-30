@@ -57,19 +57,20 @@ final class LiveTestPanel: NSObject, ObservableObject, WKNavigationDelegate, WKU
         monitor = Task { [weak self, weak web] in
             while !Task.isCancelled, let self, let web, web === self.view, self.active {
                 let snapshot = try? await web.evaluateJavaScript(
-                    "({state:window.cubiqoLiveState?.(), video:window.cubiqoLiveCanShare?.() === true})")
+                    "({state:window.cubiqoLiveState?.(), video:window.cubiqoLiveCanShare?.() === true,limit:window.cubiqoLiveLimitSeconds?.()})")
                 guard !Task.isCancelled, web === self.view else { return }
                 let data = snapshot as? [String:Any]
                 let live = LiveConnection(reported: data?["state"] as? String, hasVideo: data?["video"] as? Bool == true)
                 if self.canShare && !live.canShare { self.onDisconnect?() }
                 if self.canShare != live.canShare { self.canShare = live.canShare }
+                let limit = (data?["limit"] as? Int == 300) ? 300 : 60
                 switch live.state {
                 case .idle: self.message = "Test server ready. Select Start in the Live panel."
                 case .connecting:
-                    self.armTimeout()
+                    self.armTimeout(seconds: limit)
                     self.message = "Waiting for the Live session to start…"
                 case .active:
-                    self.armTimeout()
+                    self.armTimeout(seconds: limit)
                     self.message = live.canShare ? "Live connected. Video is available." : "Live connected. Native video is unavailable."
                 case .stopped, .failed:
                     self.message = live.state == .stopped ? "Live stopped. Disconnect before restarting." : "Live failed. Check the test panel."
@@ -83,10 +84,10 @@ final class LiveTestPanel: NSObject, ObservableObject, WKNavigationDelegate, WKU
         }
     }
 
-    private func armTimeout() {
+    private func armTimeout(seconds: Int) {
         guard watchdog == nil else { return }
         watchdog = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(61)) } catch { return }
+            do { try await Task.sleep(for: .seconds(seconds + 1)) } catch { return }
             self?.close()
         }
     }

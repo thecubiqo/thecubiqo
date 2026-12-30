@@ -46,3 +46,10 @@ The synthetic note uses an in-memory lease. It checks scope, command identity, e
 **Run one AX fixture trial** is an independent, manual Accessibility check. It checks trust without prompting, selects the own-app process, uniquely titled window and exact text field, and toggles between two fixed values. Verify denied access before testing with optional user-granted Accessibility access. Check the visible change and receipt, then revoke access. STOP prevents new work but cannot retract an OS call already admitted. Never retry an unknown result without inspection.
 
 No general mouse, keyboard, external application, payment, send, publish or unattended worker path is enabled here. Real provider entitlement, account isolation, full desktop policy and release signing remain separate acceptance gates. See the [evidence log](../../docs/macos-runtime-p0-evidence.md).
+
+## Research and document mode
+
+The optional audio-only research mode connects Live to a bounded local
+research runner. See [provider setup and acceptance boundaries](provider-probe/README.md#autonomous-public-research-and-document-mode).
+It does not need Screen Recording permission. Existing video and manual AX
+proofs remain separate.

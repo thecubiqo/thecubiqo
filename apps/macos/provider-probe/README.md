@@ -44,3 +44,42 @@ For execution, create only this synthetic fixture with the disposable user's IDs
 - An admitted execution can continue after disconnect. A transport error, partial write or changed claim yields an unverified outcome. Inspect the test board, artifacts, cost and logs before considering another trial. Never clear the attempt marker to force a retry.
 
 Official references include the [model](https://developers.openai.com/api/docs/models/gpt-live-1.2), [Live sessions](https://developers.openai.com/api/reference/resources/live/methods/create/), [WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc) and [client delegation](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client).
+
+## Autonomous public research and document mode
+
+Enable with `CUBIQO_LIVE_RESEARCH_ENABLED=true` and the scoped test keys
+`CUBIQO_LIVE_TEST_KEY` and `CUBIQO_RESEARCH_TEST_KEY` in a private shell.
+Never commit them or paste them into chat. Launch the existing loopback server
+and open the Mac Live panel. Research mode is audio-only, limited to five
+minutes and one admitted research task. After explicitly starting the call,
+say “Cubiqo, research the history of public libraries and prepare a document.”
+Use a specific public topic; if the transcript cannot be matched, type it.
+No desktop, file or arbitrary connector commands are supported.
+
+The local task manager persists progress as the conversation continues. A
+bounded Responses request runs web search, validates structured citation URLs,
+and prepares a Markdown document. The final file is verified by independent
+readback and SHA-256. Citation validation does not guarantee every claim
+is factually correct. STOP interrupts unfinished tasks; already admitted
+provider work can still incur charges. No automatic retries.
+
+Offline demo and typed fallback from the repository root:
+
+```sh
+node apps/macos/provider-probe/research-cli.mjs --demo start "Public library history"
+node apps/macos/provider-probe/research-cli.mjs --demo status
+node --test apps/macos/provider-probe/*.test.mjs
+```
+
+The demo is generated fixture data, never real research. Remove `--demo` for
+a real CLI run with the enabled flag and research key. Use `status [task-id]`,
+`show <task-id>`, `resume <task-id>` and `cancel <task-id>` to inspect and
+manage persisted jobs after closing the local Live broker. The private
+default directory is ~/Library/Application Support/Cubiqo/Research on macOS.
+
+This is an isolated local research execution adapter. The cloud Duo planner
+and worker remain behind their existing review/approval gates. No real
+Duo project or Supabase task is created by this mode. Cloud integration
+requires a secure task mapping, atomic budget/retry handling and verified
+artifact persistence. Existing development-only Duo fixture integration
+remains separate.

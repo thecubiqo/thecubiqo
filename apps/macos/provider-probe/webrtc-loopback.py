@@ -12,6 +12,7 @@ import select
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -25,8 +26,29 @@ import { createProbe } from './server.mjs';
 const port = Number(process.argv[1]);
 const lines = createInterface({input:process.stdin});
 globalThis.fetch = async () => { throw Error('No external fetch allowed'); };
+let research;
+if (process.argv[2]) {
+  const {createResearchBroker} = await import('./research-task.mjs');
+  const {runResearch} = await import('./research.mjs');
+  research = await createResearchBroker({runDirectory:process.argv[2],worker:params =>
+    runResearch(params,{env:{CUBIQO_RESEARCH_TEST_KEY:'fake-only'},fetchImpl:async(url,opts) => {
+      if (url !== 'https://api.openai.com/v1/responses' || JSON.parse(opts.body).input !== 'urban trees')
+        throw Error('Unexpected research command');
+      await new Promise(done => setTimeout(done,1850)); // keep the conversation open while polling
+      const links = ['https://example.org/a','https://example.org/b'];
+      const text = 'Test finding. [1] and [2]';
+      return Response.json({status:'completed',output:[
+        {type:'web_search_call',status:'completed',action:{type:'search',sources:links.map(url => ({type:'url',url}))}},
+        {type:'message',status:'completed',role:'assistant',content:[{type:'output_text',text,
+          annotations:links.map((url,i) => ({type:'url_citation',title:'Source '+i,url,
+            start_index:i ? text.indexOf('[2]') : text.indexOf('[1]'),
+            end_index:(i ? text.indexOf('[2]') : text.indexOf('[1]'))+3}))}]}
+      ]});
+    }})
+  });
+}
 const server = createProbe({
-  port, key:'local-fake-key',
+  port, key:'local-fake-key', research,
   duo:{
     mode:'local-duo',
     read:async () => ({source:'fixture',total:2,completed:1,active:1,waiting:0,failed:0,other:0}),
@@ -109,28 +131,28 @@ def read_line(process):
     return line.strip()
 
 
-def run(browser, root, force_h264):
+def run(browser, root, force_h264=False, research_dir=""):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     origin = f"http://127.0.0.1:{port}"
     # Separate process per codec preserves the production one-attempt rule.
     with subprocess.Popen(
-        ["node", "--input-type=module", "-e", BROKER, str(port)], cwd=root,
+        ["node", "--input-type=module", "-e", BROKER, str(port), research_dir], cwd=root,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={"PATH": os.environ["PATH"]},
     ) as process:
         try:
             assert read_line(process) == "ready"
             page = browser.new_page(service_workers="block", permissions=["microphone"])
             try:
-                exercise(page, process, origin, force_h264)
+                exercise(page, process, origin, force_h264, bool(research_dir))
             finally:
                 page.close()
         finally:
             process.terminate()
 
 
-def exercise(page, process, origin, force_h264):
+def exercise(page, process, origin, force_h264, research):
     page.set_default_timeout(12_000)
     errors, calls = [], []
     page.on("pageerror", lambda err: errors.append(str(err)))
@@ -195,6 +217,43 @@ def exercise(page, process, origin, force_h264):
     wait("window.channel?.readyState === 'open' || cubiqoLiveState() === 'failed'")
     assert evaluate("cubiqoLiveState() === 'connecting' && !cubiqoAcceptNativeFrame(frameJPEG)"), page.inner_text("#status")
     evaluate("emitEvent({type:'session.started'})")
+    if research:
+        assert "m=video" not in offer
+        wait("cubiqoLiveState() === 'active'")
+        assert evaluate("cubiqoLiveLimitSeconds() === 300 && !cubiqoLiveCanShare()")
+        evaluate("""() => {
+            const fragment = (id,delta,start_ms,end_ms) =>
+                emitEvent({type:'session.input_transcript.delta',event_id:id,delta,start_ms,end_ms});
+            emitEvent({type:'session.output_transcript.delta',event_id:'ignore',delta:'Research stocks.',
+                       start_ms:1,end_ms:100});
+            fragment('first','Cubiqo, research urban',200,1200);
+            const event = {type:'session.delegation.created',delegation:{id:'job_1',target:'client'},
+                           offset_ms:2100};
+            emitEvent(event);
+            emitEvent(event);
+            fragment('last',' trees and prepare a document.',1200,2000);
+        }""")
+        wait("replies.length >= 1")
+        assert evaluate("replies[0].content.includes('running') && !document.querySelector('#mute').disabled")
+        page.click("#mute")
+        assert evaluate("!mic.getAudioTracks()[0].enabled")
+        page.click("#mute")
+        wait("!document.querySelector('#read').hidden")
+        wait("replies.at(-1).content.includes('2 sources')")
+        assert evaluate("replies.every(r => r.delegation_id === 'job_1' && r.type === 'session.commentary.append')")
+        page.click("#read")
+        wait("document.querySelector('#report').textContent.includes('# urban trees')")
+        with page.expect_response(origin + "/stop") as response:
+            page.click("#stop")
+        assert response.value.status == 200
+        wait("pc.connectionState === 'closed'")
+        assert calls.count(("/research/start", 200)) == 1
+        assert calls.count(("/research/status", 200)) >= 1
+        assert calls.count(("/research/artifact", 200)) == 1
+        assert all(status == 200 and not path.startswith("/duo") for path,status in calls), calls
+        assert not errors, errors
+        print("PASS: audio-only research, late transcript, one task, verified disk read, progress and STOP")
+        return
     wait("cubiqoLiveCanShare()")
     token = evaluate("sessionToken")
     reject("0" * 48, 403, "session_mismatch")
@@ -281,5 +340,7 @@ if __name__ == "__main__":
             print("Testing Chromium", chromium.version, "with real broker, fake media and local peers")
             run(chromium, target, force_h264=False)
             run(chromium, target, force_h264=True)
+            with tempfile.TemporaryDirectory() as directory:
+                run(chromium, target, research_dir=directory)
         finally:
             chromium.close()

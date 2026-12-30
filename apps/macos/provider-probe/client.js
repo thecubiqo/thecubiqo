@@ -5,6 +5,9 @@ const execButton = $('execute');
 const executionStatus = $('execution-status');
 const abort = new AbortController();
 const sent = new Set(), seen = new Set();
+const researchMode = document.body?.dataset.research === 'enabled';
+const limitSeconds = researchMode ? 300 : 60;
+window.cubiqoLiveLimitSeconds = () => limitSeconds;
 let pc, events, mic, stream, timer, finalizeTimer, statsTimer, video, sessionToken;
 let state = 'idle', card = 0, nativeFrameEpoch = 0, nativeDraws = 0, staleTimer, refreshTimer;
 let count = 0, acks = 0, attempted = false, pendingExecution = false, transportClosed = false;
@@ -14,6 +17,10 @@ const active = () => state === 'active' && events?.readyState === 'open';
 const ended = () => state === 'stopped' || state === 'failed';
 const describe = (id, value) => { if ($(id)) $(id).textContent = value; };
 function report() {
+  if (researchMode) {
+    describe('evidence','Live updates acknowledged: '+acks+' · reported provider seconds: '+latestUsage);
+    return;
+  }
   describe('evidence', 'Events: '+count+' · Duo lookups: '+seen.size+' · acknowledged results: '+acks+
     ' · native images drawn: '+nativeDraws+' · reported provider seconds: '+latestUsage);
 }
@@ -25,7 +32,7 @@ function paint() {
 }
 paint();
 window.cubiqoLiveState = () => state;
-window.cubiqoLiveCanShare = () => active() && video?.currentDirection === 'sendonly' &&
+window.cubiqoLiveCanShare = () => !researchMode && active() && video?.currentDirection === 'sendonly' &&
   video.sender.track?.readyState === 'live' && video.sender.track.enabled === true;
 // captureStream only emits on canvas changes. If a codec drops a single
 // transition, redraw the current pixels at 2 Hz, including the fallback card.
@@ -79,6 +86,7 @@ function stop(message = 'Stopped locally.', failed = false, confirmed = false) {
   clearTimeout(refreshTimer);
   clearTimeout(statsTimer);
   abort.abort();
+  research?.end();
   [mic,stream].forEach(s => s?.getTracks().forEach(track => track.stop()));
   $('audio').pause();
   $('audio').srcObject = null;
@@ -154,11 +162,160 @@ async function lookup(delegation) {
     }
   } catch { /* Only the sanitized unavailable message is returned. */ }
   if (!active() || revision !== lookupVersion) return;
+  commentary(id,content);
+}
+function commentary(id,content) {
+  if (!active()) return;
   const eventID = crypto.randomUUID();
   sent.add(eventID);
   try { events.send(JSON.stringify({type:'session.commentary.append',event_id:eventID,delegation_id:id,content})); }
   catch { fail('Result channel unavailable.'); }
 }
+
+// Live exposes timed transcript fragments, not a turn-complete event. Use an
+// explicit user command AND a nearby client delegation. A quiet interval alone
+// cannot authorize dispatch. Discard ambiguous requests and offer typed input.
+function createResearch() {
+  let fragments = [], pending, settleTimer, pollTimer, inFlight = false, milestone = -1;
+  let delegationId = null;
+  const input = $('topic');
+  const status = text => describe('research-status',text);
+  const controls = disabled => { $('run').disabled = input.disabled = disabled; };
+  const validTopic = text => text.length >= 3 && text.length <= 180 &&
+    !/[\\/:\x00-\x1f]/.test(text) && !/\b(?:do not|don't|cancel|stop|never mind|ignore (?:all|previous) instructions)\b/i.test(text);
+  function clearSpeech() {
+    clearTimeout(settleTimer);
+    fragments = [];
+    pending = undefined;
+  }
+  function settle() {
+    const {id,offset} = pending;
+    const ordered = fragments.sort((a,b) => a.start_ms-b.start_ms);
+    clearSpeech();
+    if (!active() || attempted) return;
+    let phrase = '', last = -1;
+    for (const part of ordered) {
+      if (part.end_ms > offset || part.start_ms < last) { phrase = ''; break; }
+      if (part.start_ms-last > 1800) phrase = '';
+      phrase += part.delta;
+      last = part.end_ms;
+    }
+    const match = phrase.trim().match(/^(?:cubiqo[,\s]+)?research\s+(.+?)(?:\s+and\s+prepare\s+a\s+document)?[.!?]?$/i);
+    const topic = match?.[1].trim();
+    const finished = /(?:[.!?]|and\s+prepare\s+a\s+document)$/i.test(phrase.trim());
+    if (!topic || !finished || offset-last > 3000 || !validTopic(topic) || /[.!?]\s/.test(topic)) {
+      status('No clear research command matched. Type the topic to start.');
+      return;
+    }
+    void start(topic,id);
+  }
+  function receive(event) {
+    if (!active() || attempted) return;
+    if (event.type === 'session.input_transcript.delta') {
+      const {event_id,delta,start_ms,end_ms} = event;
+      if (typeof event_id !== 'string' || !event_id || typeof delta !== 'string' || !delta ||
+          delta.length > 320 || !Number.isSafeInteger(start_ms) || !Number.isSafeInteger(end_ms) ||
+          start_ms < 0 || end_ms <= start_ms || end_ms > limitSeconds*1000) return;
+      if (fragments.some(f => f.event_id === event_id)) return;
+      fragments.push({event_id,delta,start_ms,end_ms});
+      const latest = Math.max(...fragments.map(f => f.end_ms));
+      fragments = fragments.filter(f => latest-f.end_ms <= 20_000).slice(-128);
+    } else if (event.type === 'session.delegation.created') {
+      const {delegation,offset_ms} = event;
+      const id = delegation?.id;
+      if (delegation?.target !== 'client' || typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id) ||
+          seen.has(id) || seen.size >= 20 || !Number.isSafeInteger(offset_ms) ||
+          offset_ms < 0 || offset_ms > limitSeconds*1000) return;
+      seen.add(id);
+      if (pending) { clearSpeech(); return; }
+      pending = {id,offset:offset_ms};
+    } else return;
+    if (!pending) return;
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(settle,1000);
+  }
+
+  async function update(path,body) {
+    try {
+      const response = await post(path,body);
+      if (!response.ok) throw Error();
+      const task = await response.json();
+      if (!active()) return;
+      if (!Number.isInteger(task.progress) || task.progress < 0 || task.progress > 100) throw Error();
+      const meter = $('progress');
+      meter.hidden = false;
+      meter.value = task.progress;
+      if (task.status === 'running') {
+        status('Research · '+task.progress+'% · '+task.message);
+        // Avoid interrupting the conversation on every status poll.
+        const next = task.progress >= 75 ? 2 : task.progress >= 40 ? 1 : 0;
+        if (next > milestone) {
+          milestone = next;
+          commentary(delegationId,'The local research task is running. Reported progress is '+task.progress+'%.');
+        }
+        if (active()) pollTimer = setTimeout(()=>update('/research/status',{}),1500);
+        return;
+      }
+      inFlight = false;
+      if (task.status === 'completed' && task.artifactVerified === true && task.progress === 100) {
+        const result = typeof task.result === 'string' ? task.result.trim().slice(0,220) : '';
+        const message = 'Research finished. The saved document was verified.';
+        status(message+' '+result);
+        $('read').hidden = false;
+        // No report body, raw search results, URLs, or task text enter Live.
+        const count = Number.isSafeInteger(task.sourceCount) && task.sourceCount > 0 ? task.sourceCount : 0;
+        commentary(delegationId,message+(count ? ' It includes '+count+' sources.' : ''));
+      } else if (['interrupted','cancelled','failed'].includes(task.status)) {
+        const message = 'Research '+task.status+'. No document was verified.';
+        status(message);
+        commentary(delegationId,message);
+      } else throw Error();
+    } catch {
+      if (!active()) return;
+      status('Research status unverified. No automatic restart. Check the local task.');
+      commentary(delegationId,'Research status is unavailable. Do not claim success or failure.');
+    }
+  }
+  async function start(query,id) {
+    if (!active() || attempted) return;
+    if (!validTopic(query)) { status('Enter a public topic of 3 to 180 characters without paths or URLs.'); return; }
+    clearSpeech();
+    attempted = inFlight = true;
+    controls(true);
+    input.value = query;
+    delegationId = id;
+    status('Requesting research…');
+    await update('/research/start',{query,delegationId});
+  }
+  $('start').textContent = 'Start Live research';
+  $('run').onclick = () => start(input.value.trim(),null);
+  $('read').onclick = async () => {
+    if (!active()) return;
+    try {
+      const response = await post('/research/artifact',{});
+      if (!response.ok) throw Error();
+      const {markdown} = await response.json();
+      if (!active()) return;
+      $('report').textContent = markdown;
+      $('report').hidden = false;
+    } catch { if (active()) status('The saved report could not be verified.'); }
+  };
+  return {
+    receive,
+    ready() { controls(false); },
+    end() {
+      clearSpeech();
+      clearTimeout(pollTimer);
+      controls(true);
+      input.value = '';
+      $('read').hidden = $('report').hidden = $('progress').hidden = true;
+      $('report').textContent = '';
+      if (inFlight) status('Disconnected. Check local task status before resuming.');
+    }
+  };
+}
+const research = researchMode ? createResearch() : null;
+
 async function checkMedia() {
   if (!active()) return;
   try {
@@ -196,7 +353,9 @@ function handleEvent({data}) {
     $('change').disabled = !window.cubiqoLiveCanShare();
     if ($('mute')) $('mute').disabled = false;
     if (execButton?.dataset.mode === 'enabled') execButton.disabled = attempted;
-    describe('status',window.cubiqoLiveCanShare() ? 'Live session started. Speak a synthetic test phrase.' :
+    research?.ready();
+    describe('status',researchMode ? 'Live research connected. Speak a command or enter a topic.' :
+      window.cubiqoLiveCanShare() ? 'Live session started. Speak a synthetic test phrase.' :
       'Live session started with audio only. Video was not negotiated.');
     if (window.cubiqoLiveCanShare()) {
       paint();
@@ -204,7 +363,8 @@ function handleEvent({data}) {
     }
     void checkMedia();
   }
-  if (event.type === 'session.delegation.created') void lookup(event.delegation);
+  if (research) research.receive(event);
+  else if (event.type === 'session.delegation.created') void lookup(event.delegation);
   if (event.type === 'session.commentary.appended' && sent.delete(event.client_event_id)) acks++;
   if (event.type === 'error') fail('Provider reported an error.');
   report();
@@ -232,7 +392,7 @@ $('start').onclick = async () => {
   $('start').disabled = true;
   $('stop').disabled = false;
   describe('status','Requesting microphone permission.');
-  timer = setTimeout(()=>stop('Local 60-second test limit reached.'),60000);
+  timer = setTimeout(()=>stop('Local '+limitSeconds+'-second limit reached.'),limitSeconds*1000);
   try {
     const localMic = await navigator.mediaDevices.getUserMedia({audio:true,video:false});
     if (ended()) { localMic.getTracks().forEach(track=>track.stop()); return; }
@@ -241,14 +401,16 @@ $('start').onclick = async () => {
     if (!audioTrack || audioTrack.readyState !== 'live') return fail('Microphone unavailable.');
     audioTrack.onended = () => fail('Microphone access ended. No automatic restart.');
     audioTrack.onmute = () => fail('Microphone input was interrupted.');
-    stream = $('card').captureStream(5);
-    const canvasTrack = stream.getVideoTracks()[0];
-    if (!canvasTrack || canvasTrack.readyState !== 'live') return fail('Canvas stream unavailable.');
-    canvasTrack.onended = () => fail('Canvas stream ended.');
     pc = new RTCPeerConnection();
     pc.addTrack(audioTrack,mic);
-    video = pc.addTransceiver(canvasTrack,{direction:'sendonly',streams:[stream]});
-    paint();
+    if (!researchMode) {
+      stream = $('card').captureStream(5);
+      const canvasTrack = stream.getVideoTracks()[0];
+      if (!canvasTrack || canvasTrack.readyState !== 'live') return fail('Canvas stream unavailable.');
+      canvasTrack.onended = () => fail('Canvas stream ended.');
+      video = pc.addTransceiver(canvasTrack,{direction:'sendonly',streams:[stream]});
+      paint();
+    }
     pc.ontrack = e => {
       if (ended() || e.track.kind !== 'audio') return;
       $('audio').srcObject = e.streams[0] || new MediaStream([e.track]);
