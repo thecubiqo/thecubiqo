@@ -1,0 +1,34 @@
+name: macOS runtime Phase 0 — web regression
+on:
+  push:
+    branches:
+      - dev/macos-runtime-phase0
+permissions:
+  contents: read
+concurrency:
+  group: phase0-qa-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  web-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Existing tests
+        run: npm test
+      - name: Typecheck
+        if: always() && !cancelled()
+        run: npm run typecheck
+      - name: Build without production secrets
+        if: always() && !cancelled()
+        run: npm run build
