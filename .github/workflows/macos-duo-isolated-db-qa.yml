@@ -1,0 +1,60 @@
+name: macOS Duo — isolated real database QA
+on:
+  push:
+    branches: [dev/macos-runtime-phase0]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: duo-isolated-db-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  real-db:
+    if: github.ref == 'refs/heads/dev/macos-runtime-phase0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: supabase/setup-cli@v1
+        with:
+          version: '3.8.0'
+      - name: Install locked application dependencies
+        run: npm ci
+      - name: Start an independent disposable local Supabase stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cubiqo-duo-db"
+          mkdir -p "$work"
+          supabase init --workdir "$work"
+          supabase migration new duo_runtime_fixture --workdir "$work"
+          files=("$work"/supabase/migrations/*_duo_runtime_fixture.sql)
+          test "${#files[@]}" -eq 1
+          cp apps/macos/Support/duo-db-fixture/schema.sql "${files[0]}"
+          docker network create -o 'com.docker.network.bridge.host_binding_ipv4=127.0.0.1' cubiqo-duo-db-network
+          # No link, remote project, production secrets or deploy commands.
+          supabase start --workdir "$work" --network-id cubiqo-duo-db-network > "$work/start.log" 2>&1
+          supabase status --workdir "$work" -o json > "$work/status.json"
+          chmod 600 "$work/status.json"
+      - name: Test actual authenticated Next routes and database writes
+        shell: bash
+        run: node apps/macos/Support/duo-db-fixture/test-real-duo.mjs "$RUNNER_TEMP/cubiqo-duo-db/status.json"
+      - name: Destroy disposable local stack
+        if: always()
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/cubiqo-duo-db"
+          if test -f "$work/supabase/config.toml" || test -f "$work/supabase/config.jsonc"; then
+            supabase stop --workdir "$work" --no-backup
+          fi
+          docker network rm cubiqo-duo-db-network >/dev/null 2>&1 || true
+          if test -d "$work"; then rm -f "$work/status.json" "$work/start.log"; fi

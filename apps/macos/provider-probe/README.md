@@ -135,3 +135,18 @@ aggregate check. It does not prove the exact task matches or the database
 is isolated. The server enforces its existing publication gates when you
 explicitly approve a report. No automatic posting or provider call occurs
 until you start a Live trial. STOP and Control-C after the trial.
+
+### Database-backed CI integration
+
+The separate **macOS Duo — isolated real database QA** GitHub workflow
+starts an independent local Supabase stack in a disposable GitHub runner.
+It uses the fixture schema under `apps/macos/Support/duo-db-fixture/`,
+a narrow subset of the repository's Duo schema, not the full product
+migration chain. It creates two synthetic authenticated users and a
+dedicated project/task, starts the actual development Next API, and
+exercises owner and non-owner requests, wrong scope/digest, a queued task,
+competing publications, idempotent replay and exact persisted readback.
+No OpenAI request or remote Supabase project is involved.
+The job is evidence for the test route/database contract only; it is not
+verification of provider research, full app migrations, cloud planning,
+billing, or production readiness.
