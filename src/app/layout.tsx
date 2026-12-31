@@ -4,7 +4,7 @@ import '../../frontend/src/App.css';
 
 export const metadata: Metadata = {
   title: 'CubiQo',
-  description: 'CubiQo QA platform shell'
+  description: 'Explore ideas with Cubiqo by voice or text.'
 };
 
 const cleanEnv = (...values: Array<string | undefined>) => {

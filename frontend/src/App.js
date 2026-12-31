@@ -4,6 +4,8 @@ import { Canvas } from "@react-three/fiber";
 import { EffectComposer, Bloom, Noise, Vignette } from "@react-three/postprocessing";
 import { Suspense } from "react";
 import CubiQoVisual from "./components/CubiQoVisual";
+import AskPlasma from './components/AskPlasma';
+import ScreenReview from './components/ScreenReview';
 import ParticleWaveHD from "./components/ParticleWaveHD";
 import JobPipeline from "./components/JobPipeline";
 import DuoModeDashboard from "./components/DuoModeDashboard";
@@ -3829,6 +3831,10 @@ const DemoPage = () => {
   const [authError, setAuthError] = useState('');
   const [profileSyncError, setProfileSyncError] = useState('');
   const [uiVisible, setUiVisible] = useState(true);
+  const [voiceStarted, setVoiceStarted] = useState(false);
+  const [hearing, setHearing] = useState(false);
+  const typingRef = useRef(null);
+  const voiceEpoch = useRef(0);
   const [chatInput, setChatInput] = useState('');
   const [imageAttachment, setImageAttachment] = useState(null);   // base64 for API
   const [imagePreview, setImagePreview] = useState(null);         // data URL for display
@@ -4414,7 +4420,15 @@ const DemoPage = () => {
       }
     };
 
+    rec.onstart = () => {
+      if (!listeningActiveRef.current) { rec.abort(); return; }
+      setHearing(true);
+      setVoiceStarted(true);
+      startMicAnalysis();
+      playListeningCue().catch(() => {});
+    };
     rec.onresult = (e) => {
+      if (!listeningActiveRef.current || manualStopRef.current) return;
       let t = '';
       for (let i = 0; i < e.results.length; i++) t += e.results[i][0].transcript;
       transcriptRef.current = t;
@@ -4429,6 +4443,12 @@ const DemoPage = () => {
       }
     };
     rec.onerror = (e) => {
+      if (manualStopRef.current) return;
+      transcriptRef.current = '';
+      conversationActiveRef.current = false;
+      voiceReplyRequestedRef.current = false;
+      setVoiceStarted(false);
+      setHearing(false);
       console.warn('Speech error:', e.error);
       clearListeningSilenceTimer();
       listeningActiveRef.current = false;
@@ -4438,6 +4458,7 @@ const DemoPage = () => {
       setConversationError(e.error === 'not-allowed' ? 'Microphone permission denied. Use the text field instead.' : 'Voice input stopped. Use the text field or try again.');
     };
     rec.onend = () => {
+      setHearing(false);
       clearListeningSilenceTimer();
       const text = transcriptRef.current.trim();
       const wasManualStop = manualStopRef.current;
@@ -4449,12 +4470,13 @@ const DemoPage = () => {
       stopMicAnalysis();
       transcriptRef.current = '';
 
-      if (text) {
+      if (text && !wasManualStop) {
         // Keep speaker enabled — we're staying in the conversation. The AI
         // response handler will auto-restart recognition silently when it
         // finishes speaking. Do not setSpeakerEnabled(false) here.
         setIsProcessing(true);
         callBackendRef.current?.(text);
+      } else if (!conversationActiveRef.current && !wasManualStop) { return;
       } else if (wasManualStop) {
         // User explicitly tapped to stop — exit conversation mode.
         conversationActiveRef.current = false;
@@ -4474,7 +4496,12 @@ const DemoPage = () => {
         skipNextCueRef.current = true;
         listeningActiveRef.current = true;
         listeningStartedAtRef.current = Date.now();
-        try { recognitionRef.current?.start(); startMicAnalysis(); } catch {}
+        try { rec.start(); } catch {
+          conversationActiveRef.current = false;
+          listeningActiveRef.current = false;
+          setSpeakerEnabled(false);
+          setConversationError('Could not resume. Tap to retry or type.');
+        }
       } else {
         voiceReplyRequestedRef.current = false;
         setSpeakerEnabled(false);
@@ -4482,6 +4509,13 @@ const DemoPage = () => {
       }
     };
     recognitionRef.current = rec;
+    return () => {
+      voiceEpoch.current++;
+      listeningActiveRef.current = conversationActiveRef.current = false;
+      rec.onstart = rec.onend = rec.onerror = rec.onresult = null;
+      try { rec.abort(); } catch {}
+      recognitionRef.current = null;
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -4642,7 +4676,9 @@ const DemoPage = () => {
     // Reset any cue/prior playback before we attach new handlers
     try { audio.pause(); audio.currentTime = 0; } catch {}
 
+    const epoch = voiceEpoch.current;
     const playUrl = async (url) => new Promise((resolve) => {
+      if (epoch !== voiceEpoch.current) return resolve(false);
       audio.src = url;
       audio.volume = 1;
       audio.onplay = () => { setIsSpeaking(true); startAudioAnalysis(); };
@@ -4658,8 +4694,14 @@ const DemoPage = () => {
           skipNextCueRef.current = true;
           setTimeout(() => {
             if (!conversationActiveRef.current) return;
-            if (!speakerEnabled && !listeningActiveRef.current) {
-              toggleListeningRef.current?.();
+            if (epoch === voiceEpoch.current && !listeningActiveRef.current) {
+              listeningActiveRef.current = true;
+              voiceReplyRequestedRef.current = true;
+              listeningStartedAtRef.current = Date.now();
+              try { recognitionRef.current?.start(); } catch {
+                listeningActiveRef.current = conversationActiveRef.current = false;
+                setSpeakerEnabled(false);
+              }
             }
           }, 400);
         }
@@ -4711,16 +4753,21 @@ const DemoPage = () => {
 
     // Path 3 — browser SpeechSynthesis (always available, free, less premium)
     if (!played) {
-      console.log('[voice] falling back to browser SpeechSynthesis');
+      if (epoch !== voiceEpoch.current) return;
       try {
         const ok = await speakBrowserResponse(responseText);
         if (!ok) console.warn('[voice] browser SpeechSynthesis failed too');
+        if (epoch === voiceEpoch.current && conversationActiveRef.current) {
+          conversationActiveRef.current = false;
+          setSpeakerEnabled(false);
+          setVoiceStarted(false);
+        }
       } catch (err) {
         console.warn('[voice] browser TTS threw:', err?.message || err);
       }
     }
 
-    voiceReplyRequestedRef.current = false;
+    if (epoch === voiceEpoch.current) voiceReplyRequestedRef.current = false;
   };
 
   const startMicAnalysis = async () => {
@@ -4798,6 +4845,7 @@ const DemoPage = () => {
     stopAudioAnalysis();
     setSpeakingAudioLevel(0);
 
+    const epoch = voiceEpoch.current;
     let elevenLabsWorked = false;
     try {
       // Abort if ElevenLabs takes longer than 3.5 s — visual "I am listening." is enough
@@ -4815,6 +4863,7 @@ const DemoPage = () => {
       } finally {
         clearTimeout(timeout);
       }
+      if (epoch !== voiceEpoch.current || !listeningActiveRef.current) return;
       if (data?.audio_url) {
         await new Promise((resolve) => {
           audio.pause();
@@ -4840,7 +4889,7 @@ const DemoPage = () => {
     // Fallback: when ElevenLabs is over-quota / no-key / failed, use the
     // browser's built-in SpeechSynthesis so the user always hears the cue.
     // The browser voice is less premium but always available and free.
-    if (!elevenLabsWorked) {
+    if (!elevenLabsWorked && epoch === voiceEpoch.current && listeningActiveRef.current) {
       try { await speakBrowserListeningCue(); } catch {}
     }
   };
@@ -5044,7 +5093,7 @@ const DemoPage = () => {
         if (streamRes.ok) setModelUsed('agent-stream-v1');
 
         // ── Speak the agentic response via unified voice helper ──
-        if ((speakerEnabled || voiceReplyRequestedRef.current) && responseText) {
+        if ((conversationActiveRef.current || voiceReplyRequestedRef.current) && responseText) {
           playLlmResponseAudio(responseText, {
             token: initialToken,
             color: activeColor
@@ -5115,7 +5164,7 @@ const DemoPage = () => {
         const capturedSignal = signalFromRgy({ ...data.rgy, color: normalizedColor }, data.keywords || {}, cleanInput);
         if (capturedSignal) await rememberSignal(capturedSignal);
       }
-      if ((speakerEnabled || voiceReplyRequestedRef.current) && enrichedResponseText) {
+      if ((conversationActiveRef.current || voiceReplyRequestedRef.current) && enrichedResponseText) {
         // /api/converse returns audio_url inline — use it first, fall through to
         // /api/tts then browser TTS via the unified helper.
         playLlmResponseAudio(enrichedResponseText, {
@@ -5182,6 +5231,7 @@ const DemoPage = () => {
   const handleTextSubmit = async (e) => {
     e.preventDefault();
     const text = chatInput.trim();
+    if (speakerEnabled || isSpeaking) endVoice();
 
     // Image mode: if a photo is attached, send to image API first
     if (imageAttachment) {
@@ -5286,6 +5336,18 @@ const DemoPage = () => {
     }
   };
 
+  const endVoice = () => {
+    voiceEpoch.current++;
+    manualStopRef.current = true;
+    conversationActiveRef.current = listeningActiveRef.current = voiceReplyRequestedRef.current = false;
+    transcriptRef.current = '';
+    clearTimeout(listeningSilenceTimerRef.current);
+    try { recognitionRef.current?.abort(); } catch {}
+    audioRef.current?.pause();
+    window.speechSynthesis?.cancel();
+    stopMicAnalysis(); stopAudioAnalysis();
+    setSpeakerEnabled(false); setVoiceStarted(false); setHearing(false); setIsSpeaking(false);
+  };
   const toggleListening = async () => {
     // CRITICAL: do all audio + mic + recognition work synchronously inside this
     // user gesture. Mobile browsers (Chrome Android, iOS Safari) only honour
@@ -5311,6 +5373,7 @@ const DemoPage = () => {
     // because we're mid-conversation. This is the ChatGPT-voice barge-in
     // pattern — the user can cut the AI off whenever they want.
     if (isSpeaking) {
+      voiceEpoch.current++;
       try { audioRef.current?.pause(); } catch {}
       const synth = window.speechSynthesis;
       if (synth) try { synth.cancel(); } catch {}
@@ -5322,18 +5385,7 @@ const DemoPage = () => {
       return;
     }
 
-    if (speakerEnabled && !isSpeaking) {
-      // Second tap when idle-listening — user explicitly ending convo.
-      manualStopRef.current = true;
-      listeningActiveRef.current = false;
-      conversationActiveRef.current = false;
-      voiceReplyRequestedRef.current = false;
-      setConversationError('');
-      setSpeakerEnabled(false);
-      stopMicAnalysis();
-      recognitionRef.current?.stop?.();
-      return;
-    }
+    if (speakerEnabled && !isSpeaking) { endVoice(); return; }
 
     if (!recognitionRef.current) {
       setConversationError('Voice input unavailable in this browser. Use the text field instead.');
@@ -5353,15 +5405,10 @@ const DemoPage = () => {
     // mic permission grant attached to this tap.
     try {
       recognitionRef.current.start();
-    } catch (err) {
-      // start() throws if already running — safe to ignore
+    } catch {
+      endVoice();
+      setConversationError('Voice could not start. Tap to retry or type.');
     }
-    startMicAnalysis();
-
-    // STEP 2 (fire-and-forget): play the cue. The audio element was unlocked
-    // above, so when fetch resolves and we set .src + .play(), mobile honours
-    // it because the same element already passed the unlock gate.
-    playListeningCue().catch(() => {});
   };
   // Keep ref in sync so async callbacks (e.g. TTS onended) can trigger a new listen cycle
   toggleListeningRef.current = toggleListening;
@@ -5472,7 +5519,8 @@ const DemoPage = () => {
     setUiVisible(true);
     const target = event.target;
     if (target.closest('button,input,textarea,select,a,form,[data-no-voice-enable="true"]')) return;
-    if (!isProcessing && !isSpeaking) toggleListening();
+    if (speakerEnabled && !isProcessing && !isSpeaking) endVoice();
+    else if (!speakerEnabled && !isProcessing && !isSpeaking) document.getElementById('talk-start')?.focus();
   };
 
   const addKeyword = (value = keywordDraft) => {
@@ -5569,7 +5617,7 @@ const DemoPage = () => {
       <div 
         data-testid="demo-page" 
         onClick={handleDemoPageClick}
-        style={{ width: '100%', height: '100vh', background: pageTheme.background, color: pageTheme.text, position: 'relative', overflow: 'hidden', cursor: uiVisible ? 'default' : 'pointer', fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif', transition: 'background 0.45s ease, color 0.45s ease' }}
+        style={{ width: '100%', height: '100dvh', background: pageTheme.background, color: pageTheme.text, position: 'relative', overflow: 'hidden', cursor: uiVisible ? 'default' : 'pointer', fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif', transition: 'background 0.45s ease, color 0.45s ease' }}
       >
 
         {/* Toggle buttons */}
@@ -5614,7 +5662,7 @@ const DemoPage = () => {
         {/* Hero — centered with 25% margins each side */}
         <div style={{
           position: 'absolute', top: 0, bottom: 0,
-          left: '25%', right: '25%',
+          left: 'clamp(0px, 50vw - 370px, 25vw)', right: 'clamp(0px, 50vw - 370px, 25vw)',
           display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
           cursor: 'pointer', zIndex: 0
         }}>
@@ -5622,19 +5670,22 @@ const DemoPage = () => {
             
             {/* SINGLE HERO VISUAL: Clean morphing system using provided prototype */}
             <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 1, filter: pageTheme.canvasFilter, transition: 'filter 0.45s ease' }}>
-              <ParticleWaveHD isVoiceMode={speakerEnabled || isProcessing || isSpeaking} audioLevel={speakingAudioLevel} />
+              <AskPlasma active={voiceStarted && speakerEnabled} phase={isSpeaking ? 'speaking' : isProcessing ? 'thinking' : hearing ? 'listening' : 'idle'} audioLevel={speakingAudioLevel}>
+                <ParticleWaveHD isVoiceMode={speakerEnabled || isProcessing || isSpeaking} audioLevel={speakingAudioLevel} />
+              </AskPlasma>
             </div>
           </div>
 
-          <div style={{ position: 'absolute', bottom: '8%', width: 'min(92vw, 560px)', display: 'flex', flexDirection: 'column', alignItems: 'center', pointerEvents: 'auto', textAlign: 'center', gap: 14, transition: 'opacity 0.8s ease', opacity: uiVisible ? 1 : 0 }}>
-            {showVoiceEnablePrompt && (
-              <div style={{
+          <div style={{ position: 'absolute', bottom: 'max(3%,env(safe-area-inset-bottom))', maxHeight: '80dvh', overflowY: 'auto', padding: '8px 0', width: 'min(92vw, 560px)', display: 'flex', flexDirection: 'column', alignItems: 'center', pointerEvents: 'auto', textAlign: 'center', gap: 14, transition: 'opacity 0.8s ease', opacity: uiVisible ? 1 : 0 }}>
+            {showVoiceEnablePrompt && (<div style={{display:'flex',alignItems:'center',gap:10}}>
+              <button id="talk-start" type="button" onClick={() => void toggleListening()} style={{
+                background: "transparent", border: 0, padding: 6, cursor: "pointer", fontFamily: "inherit",
                 display: 'flex', alignItems: 'center', gap: 12,
                 color: pageTheme.promptText, letterSpacing: 1.6,
                 textTransform: 'uppercase', fontSize: '0.72rem', fontWeight: 500,
                 textShadow: '0 0 22px rgba(255,255,255,0.12)'
               }}>
-                <div aria-hidden="true" style={{
+                <span aria-hidden="true" style={{
                   width: 52, height: 52, borderRadius: '50%',
                   display: 'flex', alignItems: 'center', justifyContent: 'center',
                   background: pageTheme.promptBubble,
@@ -5643,10 +5694,20 @@ const DemoPage = () => {
                   backdropFilter: 'blur(24px) saturate(1.25)', WebkitBackdropFilter: 'blur(24px) saturate(1.25)'
                 }}>
                   <Volume2 size={22} strokeWidth={1.45} color={pageTheme.promptIcon} />
-                </div>
-                <span>Tap to enable</span>
-              </div>
-            )}
+                </span>
+                <span>Tap to Talk</span>
+              </button>
+              <button type="button" style={{color:pageTheme.promptText,padding:'12px 16px',borderRadius:24,border:'1px solid currentColor'}} onClick={()=>typingRef.current?.focus()}>Type</button>
+            </div>)}
+            {speakerEnabled && <div style={{display:'flex',gap:16,color:pageTheme.promptText}}>
+              {isSpeaking && <button type="button" onClick={toggleListening}>Interrupt</button>}
+              <button type="button" onClick={endVoice}>End voice</button>
+            </div>}
+            {showVoiceEnablePrompt && !lastUserMessage && <small data-no-voice-enable="true" style={{color:pageTheme.promptText,fontSize:12}}>Voice sends after a pause. End voice to stop the mic.</small>}
+            {showVoiceEnablePrompt && !imageAttachment && <ScreenReview token={accessToken} onUse={description=>{
+              setChatInput(previous => [previous, description].filter(Boolean).join('\n'));
+              typingRef.current?.focus();
+            }}/>}
 
             {(lastUserMessage || aiResponse || isProcessing || isStreaming) && (
               <div style={{
@@ -5873,6 +5934,7 @@ const DemoPage = () => {
                 {imageLoading ? <RefreshCw size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <Camera size={14} />}
               </button>
               <input
+                ref={typingRef} aria-label="Type to Cubiqo"
                 value={chatInput}
                 onChange={e => setChatInput(e.target.value)}
                 disabled={isProcessing || imageLoading}
@@ -5900,7 +5962,7 @@ const DemoPage = () => {
 
             {speakerEnabled && !conversationError && (
               <div style={{ color: 'rgba(251,191,36,0.92)', fontSize: '0.74rem', letterSpacing: 2, textTransform: 'uppercase', animation: 'pulse 1.6s ease-in-out infinite' }}>
-                I am listening.
+                {isSpeaking ? 'Speaking' : isProcessing ? 'Thinking…' : hearing ? 'Listening' : voiceStarted ? 'Voice on' : 'Starting microphone…'}
               </div>
             )}
 

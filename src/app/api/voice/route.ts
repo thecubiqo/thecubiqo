@@ -6,7 +6,6 @@ import { guardPermission } from '@/next/lib/agent/permission-guard';
 export const maxDuration = 30;
 export const runtime = 'nodejs';
 
-const elevenlabs = new ElevenLabsClient({ apiKey: process.env.ELEVENLABS_API_KEY! });
 const VOICE_ID = process.env.ELEVENLABS_VOICE_ID || 'SAz9YHcvj6GT2YYXdXww'; // River
 
 // POST /api/voice?mode=stt  — body: { audio: base64string, mimeType?: string }
@@ -64,6 +63,10 @@ export async function POST(request: NextRequest) {
   const { text } = await request.json();
   if (!text?.trim()) return Response.json({ error: 'No text provided' }, { status: 400 });
 
+  // Resolve the provider at request time, not during Next.js build-time module evaluation.
+  const apiKey = process.env.ELEVENLABS_API_KEY;
+  if (!apiKey) return Response.json({ error: 'Voice provider is not configured' }, { status: 503 });
+  const elevenlabs = new ElevenLabsClient({ apiKey });
   const audioStream = await elevenlabs.textToSpeech.stream(VOICE_ID, {
     text,
     modelId: 'eleven_flash_v2_5',
