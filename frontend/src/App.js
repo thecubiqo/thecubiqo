@@ -3835,6 +3835,8 @@ const DemoPage = () => {
   const [hearing, setHearing] = useState(false);
   const typingRef = useRef(null);
   const voiceEpoch = useRef(0);
+  const answerRequest = useRef(null);
+  useEffect(() => () => answerRequest.current?.abort(), []);
   const [chatInput, setChatInput] = useState('');
   const [imageAttachment, setImageAttachment] = useState(null);   // base64 for API
   const [imagePreview, setImagePreview] = useState(null);         // data URL for display
@@ -4966,6 +4968,8 @@ const DemoPage = () => {
 
     const shouldUseAgenticFlow = Boolean(options.agentFirst) || /(repo|code|stack|route|routes|built|framework|implementation|self|yourself|what model|test|tests|regression|diagnostic|runtime|provider|supabase|vercel|nextjs|next\.js|react|agentic|what did you check|what can you inspect|job|jobs|career|resume|linkedin|indeed|dice|application|apply|interview|recruiter|startup|business|market|revenue|investor|investors|funding|brainstorm|validate|validation|customer|competitor|growth|ecomm|ecommerce|shopify|printify|printful|pod|fashion|brand|clothing|sales|marketing|gfx|gfxtools|routine|memory|daily|context|research|browser|extension|social|affiliate|campaign|shopping|food|taxi|calendar|email|smart-home|smart home|cq|messenger|wallet|crypto|payment|self-heal|self heal|reporting|coder|studio|camera|biometric|voice|microphone)/i.test(cleanInput);
 
+    const request = new AbortController();
+    answerRequest.current = request;
     try {
       // RGY classification is independent of the answer path. It updates the
       // right panel immediately, while matching remains off until user intent
@@ -5008,6 +5012,7 @@ const DemoPage = () => {
         setAgentMode('working');
         setIsStreaming(true);
         const streamRes = await fetch('/api/agent/stream', {
+          signal: request.signal,
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -5045,9 +5050,15 @@ const DemoPage = () => {
                   if (parsed.type === 'text-delta') {
                     const chunk = parsed.delta ?? parsed.textDelta ?? '';
                     if (chunk) { responseText += chunk; setAiResponse(responseText); }
-                  } else if (parsed.type === 'tool-input-available' || parsed.type === 'tool-output-available') {
-                    const toolName = parsed.toolName || parsed.tool || 'tool';
-                    liveTrace.push({ tool: toolName, status: 'completed', summary: 'ran' });
+                  } else if (['tool-input-available','tool-output-available','tool-output-error','tool-input-error'].includes(parsed.type)) {
+                    const previous = parsed.toolCallId ? liveTrace.findIndex(item => item.id === parsed.toolCallId) : -1;
+                    const tool = parsed.toolName || parsed.tool || liveTrace[previous]?.tool || 'tool';
+                    const failed = parsed.type.endsWith('-error') || parsed.output?.error || parsed.output?.ok === false;
+                    const status = failed ? 'failed' : parsed.type === 'tool-input-available' ? 'requested' : 'received';
+                    const summary = failed ? 'Tool reported an error' : status === 'requested' ? 'Awaiting a result' : 'Tool returned a response';
+                    const item = { id: parsed.toolCallId, tool, status, summary };
+                    if (previous < 0) liveTrace.push(item);
+                    else liveTrace[previous] = item;
                     setAgentTrace([...liveTrace]);
                     setAgentTraceOpen(true);
                   }
@@ -5057,7 +5068,7 @@ const DemoPage = () => {
                 try {
                   const toolInfo = JSON.parse(t.slice(2));
                   const toolName = toolInfo?.toolName || toolInfo?.tool || 'tool';
-                  liveTrace.push({ tool: toolName, status: 'completed', summary: 'running…' });
+                  liveTrace.push({ tool: toolName, status: 'requested', summary: 'Request sent' });
                   setAgentTrace([...liveTrace]);
                   setAgentTraceOpen(true);
                 } catch {}
@@ -5067,6 +5078,7 @@ const DemoPage = () => {
         } else {
           // Fallback to JSON agent
           const agentRes = await fetch('/api/agent', {
+            signal: request.signal,
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...(initialToken ? { Authorization: `Bearer ${initialToken}` } : {}) },
             body: JSON.stringify({ message: cleanInput, history: memoryEventsToHistory(user?.id ? [...visitMemory, ...userMemory] : visitMemory) })
@@ -5088,7 +5100,7 @@ const DemoPage = () => {
         setAiResponse(responseText);
         const isConversationDelegated = false;
         const nextAgentTrace = liveTrace;
-        if (!liveTrace.length) setAgentTrace([]);
+        setAgentTrace(current => current.map(item => item.status === 'requested' ? { ...item, status:'unknown', summary:'No result reported' } : item));
         setAgentMode('read-only');
         if (streamRes.ok) setModelUsed('agent-stream-v1');
 
@@ -5179,6 +5191,12 @@ const DemoPage = () => {
         console.warn('Optional conversation memory failed:', memoryError.message);
       }
     } catch (err) {
+      if (request.signal.aborted) {
+        setAgentMode('idle');
+        setAgentTrace(current => current.map(item => item.status === 'requested' ? { ...item, status:'unknown', summary:'Stopped waiting' } : item));
+        setConversationError('Stopped waiting. Work already sent may continue.');
+        return;
+      }
       // Fallback: local keyword extraction
       const words = cleanInput.toLowerCase().split(/\s+/).filter(w => w.length > 2);
       const activityVerbs = new Set(['build', 'ship', 'code', 'draft', 'write', 'plan', 'book', 'schedule', 'train', 'review', 'call', 'send', 'buy', 'sell', 'trade', 'collaborate', 'run', 'fix', 'linkedin', 'yoga', 'wellness', 'career', 'vibe']);
@@ -5223,6 +5241,8 @@ const DemoPage = () => {
         rgy: { color: 'yellow', intent: 'degraded_connection' }
       });
     } finally {
+      if (answerRequest.current === request) answerRequest.current = null;
+      setIsStreaming(false);
       setIsProcessing(false);
     }
   };
@@ -5593,6 +5613,9 @@ const DemoPage = () => {
   };
 
   const agentTraceTone = {
+    requested: { label: 'Requested', color: '#a5b4fc' },
+    received: { label: 'Returned', color: '#7dd3fc' },
+    unknown: { label: 'Unconfirmed', color: '#fbbf24' },
     completed: { label: 'Checked', color: '#34d399' },
     blocked: { label: 'Blocked', color: '#fbbf24' },
     failed: { label: 'Failed', color: '#fb7185' }
@@ -5699,6 +5722,10 @@ const DemoPage = () => {
               </button>
               <button type="button" style={{color:pageTheme.promptText,padding:'12px 16px',borderRadius:24,border:'1px solid currentColor'}} onClick={()=>typingRef.current?.focus()}>Type</button>
             </div>)}
+            {isStreaming && <button type="button" style={{color:pageTheme.promptText,padding:8}} onClick={() => {
+              answerRequest.current?.abort();
+              if (speakerEnabled) endVoice();
+            }}>Stop waiting</button>}
             {speakerEnabled && <div style={{display:'flex',gap:16,color:pageTheme.promptText}}>
               {isSpeaking && <button type="button" onClick={toggleListening}>Interrupt</button>}
               <button type="button" onClick={endVoice}>End voice</button>
@@ -5829,9 +5856,9 @@ const DemoPage = () => {
                       >
                         <span className="inline-flex items-center gap-2">
                           <BrainCircuit size={14} />
-                          What I checked
+                          Agent activity
                           <Badge variant="outline" className="border-white/10 text-white/45">
-                            {agentMode === 'working' ? 'Working' : 'Read-only V1'}
+                            {agentMode === 'working' ? 'Working' : 'Activity'}
                           </Badge>
                         </span>
                         <ChevronDown size={14} />
@@ -5840,7 +5867,7 @@ const DemoPage = () => {
                     <CollapsibleContent>
                       <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
                         {agentTrace.length ? agentTrace.map((item, index) => {
-                          const tone = agentTraceTone[item.status] || agentTraceTone.completed;
+                          const tone = agentTraceTone[item.status] || agentTraceTone.unknown;
                           return (
                             <div key={`${item.tool}-${index}`} style={{
                               display: 'grid',
@@ -5853,7 +5880,7 @@ const DemoPage = () => {
                               padding: '8px 10px',
                               color: pageTheme.responseText
                             }}>
-                              <CheckCircle2 size={14} color={tone.color} />
+                              {item.status === 'completed' ? <CheckCircle2 size={14} color={tone.color} /> : <span style={{color:tone.color}}>•</span>}
                               <div style={{ minWidth: 0 }}>
                                 <div style={{ color: pageTheme.responseText, fontSize: '0.72rem', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.tool}</div>
                                 <div style={{ color: pageTheme.responseMuted, fontSize: '0.68rem', marginTop: 2 }}>{item.summary}</div>
@@ -5865,7 +5892,7 @@ const DemoPage = () => {
                           );
                         }) : (
                           <div style={{ color: pageTheme.responseMuted, fontSize: '0.72rem', lineHeight: 1.45 }}>
-                            CubiQo used the agentic read-only path. No repo tool was required for this answer.
+                            {isStreaming ? 'Waiting for a response…' : 'No tool results reported.'}
                           </div>
                         )}
                       </div>
