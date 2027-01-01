@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import CubiqoUniverse from "../../frontend/src/components/CubiqoUniverse";
 import '../../frontend/src/index.css';
 import '../../frontend/src/App.css';
 
@@ -38,7 +39,7 @@ export default function RootLayout({
     <html lang="en">
       <body>
         <script dangerouslySetInnerHTML={{ __html: publicEnvScript }} />
-        {children}
+        <CubiqoUniverse>{children}</CubiqoUniverse>
       </body>
     </html>
   );

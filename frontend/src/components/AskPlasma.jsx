@@ -45,6 +45,8 @@ export default function AskPlasma({ active, phase, audioLevel, children }) {
   const canvas = useRef(null);
   const input = useRef({ active, phase, audioLevel });
   input.current = { active, phase, audioLevel };
+  const redraw = useRef(null);
+  useEffect(() => { redraw.current?.(); }, [phase]);
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
@@ -72,8 +74,8 @@ export default function AskPlasma({ active, phase, audioLevel, children }) {
       const forward = eye.clone().normalize().negate();
       const side = forward.clone().cross(new T.Vector3(0,1,0)).normalize();
       // Begin as a rounded plasma volume, then converge on the Ask cuboid.
-      // The outgoing particle wave is a separate visual, not the same mesh.
-      const u = { cornerRadius:.925, faceHeight:0, audioLevel:0, micMix:1,
+      // Keep the same mesh and clock through navigation and voice changes.
+      const u = { cornerRadius:.62, faceHeight:0, audioLevel:0, micMix:1,
         cursor:new T.Vector2(),origin:new T.Vector2(),age:10,force:0,
         drive:.5,shadow:1,baseY:-1.3,field:lattice,eyePosition:eye,
         viewForward:forward,viewSide:side,viewUp:side.clone().cross(forward),
@@ -94,7 +96,7 @@ export default function AskPlasma({ active, phase, audioLevel, children }) {
         const current = input.current;
         const index = states[current.phase] ?? 6;
         const weights = u.weights;
-        const blend = media.matches ? 1 : 1-Math.exp(-dt*6);
+        const blend = media.matches ? 1 : 1-Math.exp(-dt*3.5);
         let speed = 0;
         for(let i=0;i<8;i++){weights[i]=T.MathUtils.lerp(weights[i],Number(i===index),blend);speed+=speeds[i]*weights[i];}
         uniforms.audioLevel.value = Math.max(0, Math.min(1, Number(current.audioLevel)||0));
@@ -106,19 +108,21 @@ export default function AskPlasma({ active, phase, audioLevel, children }) {
         uniforms.tapTime.value+=flow;
         u.motion.y=weights[2];
         uniforms.plasmaTurn.value=.064*Math.sin(uniforms.time.value*.81);
-        const radius = index===1?.28:index===2?.215:index===5?.26:.245;
+        const radius = index === 0 ? .62 : index === 1 ? .24 : index === 2 ? .19 : index === 5 ? .29 : .46;
         uniforms.cornerRadius.value=T.MathUtils.lerp(uniforms.cornerRadius.value,radius,blend);
         nodes(dt);
         renderer.render(scene,camera);
         if(!failed && !reportedReady) { reportedReady = true; setReady(true); }
       };
       let last = 0;
-      const frame = ms => { const dt=last ? Math.min(.1,(ms-last)/1000):0; last=ms; draw(dt); };
+      const frame = ms => {
+        if (document.hidden || (last && ms-last < (input.current.phase==='ready'?40:25))) return;
+        const dt=last ? Math.min(.1,(ms-last)/1000):0; last=ms; draw(dt); };
       const resize = () => {
         const w=area.clientWidth,h=area.clientHeight;
         if(!w||!h||failed)return;
         // Bound fill cost; the prototype's original raymarch uses many samples.
-        renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.5,Math.sqrt(900000/(w*h))));
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.5,Math.sqrt(560000/(w*h))));
         renderer.setSize(w,h,false);
         uniforms.aspect.value=w/h;
         uniforms.fieldOfView.value=.343*Math.max(1,w/h);
@@ -128,9 +132,11 @@ export default function AskPlasma({ active, phase, audioLevel, children }) {
       observer = new ResizeObserver(resize); observer.observe(area);
       media.addEventListener('change',motion);
       dispose = () => { media.removeEventListener('change',motion); };
+      redraw.current = () => { if (media.matches) draw(0); };
       resize(); motion();
     } catch { unavailable(); }
     return () => {
+      redraw.current = null;
       target.removeEventListener('webglcontextlost',onLost);
       observer?.disconnect(); dispose();
       renderer?.setAnimationLoop(null);

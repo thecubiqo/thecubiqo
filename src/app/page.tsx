@@ -2,35 +2,30 @@
 
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
+import { Brand } from '../../frontend/src/components/CubiqoUniverse';
+import prompts from '../../frontend/src/components/starters.json';
 import styles from './launch.module.css';
 
 export default function LandingPage() {
   const router = useRouter();
   return (
-    <main className={styles.site} data-testid="landing-page" onClick={(event) => {
-      if (event.target instanceof Element && !event.target.closest("a") && !window.getSelection()?.toString()) {
-        router.push("/app");
-      }
+    <main className={styles.site} data-testid="landing-page" onClick={event => {
+      if (event.target instanceof Element && !event.target.closest('a') && !window.getSelection()?.toString()) router.push('/app');
     }}>
       <header className={styles.header}>
-        <Link className={styles.brand} href="/app">CubiQo<span> / </span>INTELLIGENCE</Link>
-        <Link className={styles.navLaunch} href="/app">Launch App <span aria-hidden="true">↗</span></Link>
+        <Brand/>
+        <Link href="/app">Launch App <span aria-hidden="true">↗</span></Link>
       </header>
       <section className={styles.hero}>
-        <div className={styles.copy}>
-          <h1>Curiosity has<br/><em>no limits.</em></h1>
-          <p>What would you like to understand? Follow a question from the first spark of curiosity to a plan you can use.</p>
-          <Link href="/app" className={styles.launch}>Launch App <span aria-hidden="true">↗</span></Link>
-        </div>
-        <div className={styles.observatory} aria-hidden="true">
-          <div className={styles.orbit}/><div className={styles.orbitTwo}/>
-          <div className={styles.planet}/><div className={styles.scan}/>
-        </div>
+        <p className={styles.label}>VOICE + TEXT</p>
+        <h1>Follow your<br/><em>curiosity.</em></h1>
+        <p className={styles.detail}>Ask CubiQo a question. Explore it out loud, compare ideas, or turn a thought into your next step.</p>
+        <Link href="/app" className="cq-action">Launch App <span aria-hidden="true">→</span></Link>
       </section>
-      <section className={styles.questions} aria-label="Questions to explore">
-        <div><h2>Understand</h2><p>How do trees share resources underground?</p></div>
-        <div><h2>Imagine</h2><p>What would a city designed for silence sound like?</p></div>
-        <div><h2>Act</h2><p>How could I test my idea in a weekend?</p></div>
+      <section className={styles.questions} aria-label="Try a question">
+        {prompts.map(({id,label,question})=><Link key={id} href={'/app?start='+id}>
+          <div className={styles.label}>{label} <span aria-hidden="true">↗</span></div>{question}
+        </Link>)}
       </section>
     </main>
   );

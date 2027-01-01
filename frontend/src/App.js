@@ -4,9 +4,11 @@ import { Canvas } from "@react-three/fiber";
 import { EffectComposer, Bloom, Noise, Vignette } from "@react-three/postprocessing";
 import { Suspense } from "react";
 import CubiQoVisual from "./components/CubiQoVisual";
-import AskPlasma from './components/AskPlasma';
+import { Brand } from './components/CubiqoUniverse';
+import starters from './components/starters.json';
+import { Mic } from 'lucide-react';
 import ScreenReview from './components/ScreenReview';
-import ParticleWaveHD from "./components/ParticleWaveHD";
+import { useSearchParams } from "next/navigation";
 import JobPipeline from "./components/JobPipeline";
 import DuoModeDashboard from "./components/DuoModeDashboard";
 import { Menu, Activity, X, Mail, Lock, Send, Plus, Volume2, Moon, Sun, Minus, User, LogOut, LayoutDashboard, BookOpen, Briefcase, Rocket, ShoppingBag, Package, Code2, ShieldCheck, Globe2, Camera, Fingerprint, Bot, Search, BrainCircuit, ChevronDown, CheckCircle2, ClipboardList, FileText, Clock3, RefreshCw, AlertTriangle, Monitor, MousePointerClick, Keyboard, Eye, Archive, Layers, SlidersHorizontal, Image as ImageIcon } from "lucide-react";
@@ -30,22 +32,6 @@ const SignalIcon = ({ size = 18 }) => (
     }}
   />
 );
-
-const LandingPage = () => {
-  const navigate = useNavigate();
-  return (
-    <div data-testid="landing-page" className="landing-page" onClick={() => navigate('/app')}>
-      <div className="landing-visual" aria-hidden="true">
-        <ParticleWaveHD isVoiceMode={false} presentation="landing" />
-      </div>
-      <div className="landing-lockup">
-        <h1 className="landing-title">CubiQo</h1>
-        <p className="landing-subtitle">One Mind. Many Dimensions.</p>
-      </div>
-      <p className="landing-entry">Tap anywhere to begin</p>
-    </div>
-  );
-};
 
 const VISITOR_MEMORY_KEY = 'cubiqo_visit_memory_v1';
 const MEMORY_EVENT_LIMIT = 10;
@@ -3717,7 +3703,7 @@ const AuthCallbackPage = () => {
   );
 };
 
-const DemoPage = () => {
+const DemoPage = ({ starter }) => {
   const navigate = useNavigate();
   const [speakerEnabled, setSpeakerEnabled] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -3837,7 +3823,9 @@ const DemoPage = () => {
   const voiceEpoch = useRef(0);
   const answerRequest = useRef(null);
   useEffect(() => () => answerRequest.current?.abort(), []);
-  const [chatInput, setChatInput] = useState('');
+  const [chatInput, setChatInput] = useState(() => {
+    return starters.find(item => item.id === starter)?.question || '';
+  });
   const [imageAttachment, setImageAttachment] = useState(null);   // base64 for API
   const [imagePreview, setImagePreview] = useState(null);         // data URL for display
   const [imageGenResult, setImageGenResult] = useState(null);     // last generated image
@@ -4966,7 +4954,24 @@ const DemoPage = () => {
     const initialToken = initialSessionData?.session?.access_token;
     let rgyClassifiedThisTurn = false;
 
-    const shouldUseAgenticFlow = Boolean(options.agentFirst) || /(repo|code|stack|route|routes|built|framework|implementation|self|yourself|what model|test|tests|regression|diagnostic|runtime|provider|supabase|vercel|nextjs|next\.js|react|agentic|what did you check|what can you inspect|job|jobs|career|resume|linkedin|indeed|dice|application|apply|interview|recruiter|startup|business|market|revenue|investor|investors|funding|brainstorm|validate|validation|customer|competitor|growth|ecomm|ecommerce|shopify|printify|printful|pod|fashion|brand|clothing|sales|marketing|gfx|gfxtools|routine|memory|daily|context|research|browser|extension|social|affiliate|campaign|shopping|food|taxi|calendar|email|smart-home|smart home|cq|messenger|wallet|crypto|payment|self-heal|self heal|reporting|coder|studio|camera|biometric|voice|microphone)/i.test(cleanInput);
+    // Preserve the existing decision if the Python function is unavailable.
+    let routingDecision;
+    const routing = new AbortController();
+    const deadline = setTimeout(() => routing.abort(), 1800);
+    try {
+      const res = await fetch('/api/cubiqo', {
+        method:'POST', credentials:'omit', signal:routing.signal,
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({message:cleanInput,agentFirst:Boolean(options.agentFirst)})
+      });
+      if (res.ok) {
+        const decision = await res.json();
+        if (decision.version === 1 && ['agent','conversation'].includes(decision.mode))
+          routingDecision = decision.mode === 'agent';
+      }
+    } catch { /* Existing chat remains usable during cold starts. */ }
+    finally { clearTimeout(deadline); }
+    const shouldUseAgenticFlow = Boolean(options.agentFirst) || (routingDecision ?? /(repo|code|stack|route|routes|built|framework|implementation|self|yourself|what model|test|tests|regression|diagnostic|runtime|provider|supabase|vercel|nextjs|next\.js|react|agentic|what did you check|what can you inspect|job|jobs|career|resume|linkedin|indeed|dice|application|apply|interview|recruiter|startup|business|market|revenue|investor|investors|funding|brainstorm|validate|validation|customer|competitor|growth|ecomm|ecommerce|shopify|printify|printful|pod|fashion|brand|clothing|sales|marketing|gfx|gfxtools|routine|memory|daily|context|research|browser|extension|social|affiliate|campaign|shopping|food|taxi|calendar|email|smart-home|smart home|cq|messenger|wallet|crypto|payment|self-heal|self heal|reporting|coder|studio|camera|biometric|voice|microphone)/i.test(cleanInput));
 
     const request = new AbortController();
     answerRequest.current = request;
@@ -5445,6 +5450,13 @@ const DemoPage = () => {
   const rgySelectorOrder = ['red', 'yellow', 'green'];
   const showVoiceEnablePrompt = !speakerEnabled && !isProcessing && !isSpeaking;
   const activeHeroScale = ((speakerEnabled || isProcessing || isSpeaking) ? 1.04 : 1) * (visualScale / 100);
+  const phase = isSpeaking ? 'speaking' : isProcessing ? 'thinking' : hearing ? 'listening' : speakerEnabled ? 'idle' : 'ready';
+  const engaged = Boolean(lastUserMessage || imageAttachment || aiResponse);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cubiqo:phase', {detail:{
+      phase, audio:speakingAudioLevel, scale:activeHeroScale, light:!isDark, engaged
+    }}));
+  }, [phase, speakingAudioLevel, activeHeroScale, isDark, engaged]);
   const pageTheme = isDark ? {
     background: '#08080f',
     text: '#f8fafc',
@@ -5640,7 +5652,7 @@ const DemoPage = () => {
       <div 
         data-testid="demo-page" 
         onClick={handleDemoPageClick}
-        style={{ width: '100%', height: '100dvh', background: pageTheme.background, color: pageTheme.text, position: 'relative', overflow: 'hidden', cursor: uiVisible ? 'default' : 'pointer', fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif', transition: 'background 0.45s ease, color 0.45s ease' }}
+        style={{ width: '100%', height: '100dvh', background: 'transparent', color: pageTheme.text, position: 'relative', overflow: 'hidden', cursor: uiVisible ? 'default' : 'pointer', fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif', transition: 'background 0.45s ease, color 0.45s ease' }}
       >
 
         {/* Toggle buttons */}
@@ -5648,7 +5660,7 @@ const DemoPage = () => {
           { side: 'left', open: leftPanelOpen, toggle: () => setLeftPanelOpen(v => !v), Icon: Menu, offset: 28 },
           { side: 'right', open: rightPanelOpen, toggle: () => setRightPanelOpen(v => !v), Icon: Activity, offset: 42 }
         ].map(({ side, open, toggle, Icon, offset }) => (
-          <button key={side} onClick={toggle} style={{
+          <button key={side} aria-label={side === 'left' ? 'Menu' : 'Signals'} aria-expanded={open} onClick={toggle} style={{
             position: 'absolute', top: 28, [side]: offset, zIndex: 100,
             background: open ? pageTheme.toggleBgActive : pageTheme.toggleBg,
             border: `1px solid ${pageTheme.toggleBorder}`,
@@ -5663,74 +5675,23 @@ const DemoPage = () => {
           </button>
         ))}
 
-        {/* PERSISTENT BRAND LOCKUP (Top Left) */}
-        <div style={{ 
-          position: 'absolute', top: 18, left: 94, zIndex: 100,
-          pointerEvents: 'none', transition: 'all 0.8s cubic-bezier(0.16, 1, 0.3, 1)',
-          opacity: uiVisible ? 1 : 0,
-          transform: uiVisible ? 'translateX(0)' : 'translateX(-20px)'
-        }}>
-          <img
-            src="/assets/cubiqo-brand-lockup-transparent.png"
-            alt="CubiQo - Home to General Intelligence"
-            style={{
-              display: 'block',
-              width: 'clamp(230px, 23vw, 390px)',
-              height: 'auto',
-              objectFit: 'contain'
-            }}
-          />
-        </div>
-
-        {/* Hero — centered with 25% margins each side */}
-        <div style={{
-          position: 'absolute', top: 0, bottom: 0,
-          left: 'clamp(0px, 50vw - 370px, 25vw)', right: 'clamp(0px, 50vw - 370px, 25vw)',
-          display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
-          cursor: 'pointer', zIndex: 0
-        }}>
-          <div style={{ width: '100%', height: '100%', position: 'relative', transition: 'transform 0.6s ease', transform: `scale(${activeHeroScale})` }}>
-            
-            {/* SINGLE HERO VISUAL: Clean morphing system using provided prototype */}
-            <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 1, filter: pageTheme.canvasFilter, transition: 'filter 0.45s ease' }}>
-              <AskPlasma active={voiceStarted && speakerEnabled} phase={isSpeaking ? 'speaking' : isProcessing ? 'thinking' : hearing ? 'listening' : 'idle'} audioLevel={speakingAudioLevel}>
-                <ParticleWaveHD isVoiceMode={speakerEnabled || isProcessing || isSpeaking} audioLevel={speakingAudioLevel} />
-              </AskPlasma>
-            </div>
-          </div>
-
-          <div style={{ position: 'absolute', bottom: 'max(3%,env(safe-area-inset-bottom))', maxHeight: '80dvh', overflowY: 'auto', padding: '8px 0', width: 'min(92vw, 560px)', display: 'flex', flexDirection: 'column', alignItems: 'center', pointerEvents: 'auto', textAlign: 'center', gap: 14, transition: 'opacity 0.8s ease', opacity: uiVisible ? 1 : 0 }}>
-            {showVoiceEnablePrompt && (<div style={{display:'flex',alignItems:'center',gap:10}}>
-              <button id="talk-start" type="button" onClick={() => void toggleListening()} style={{
-                background: "transparent", border: 0, padding: 6, cursor: "pointer", fontFamily: "inherit",
-                display: 'flex', alignItems: 'center', gap: 12,
-                color: pageTheme.promptText, letterSpacing: 1.6,
-                textTransform: 'uppercase', fontSize: '0.72rem', fontWeight: 500,
-                textShadow: '0 0 22px rgba(255,255,255,0.12)'
-              }}>
-                <span aria-hidden="true" style={{
-                  width: 52, height: 52, borderRadius: '50%',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  background: pageTheme.promptBubble,
-                  border: `1px solid ${pageTheme.toggleBorder}`,
-                  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.18), 0 18px 42px rgba(0,0,0,0.18)',
-                  backdropFilter: 'blur(24px) saturate(1.25)', WebkitBackdropFilter: 'blur(24px) saturate(1.25)'
-                }}>
-                  <Volume2 size={22} strokeWidth={1.45} color={pageTheme.promptIcon} />
-                </span>
-                <span>Tap to Talk</span>
-              </button>
-              <button type="button" style={{color:pageTheme.promptText,padding:'12px 16px',borderRadius:24,border:'1px solid currentColor'}} onClick={()=>typingRef.current?.focus()}>Type</button>
-            </div>)}
+        <Brand home/>
+        <div style={{position:'absolute',inset:0,display:'flex',justifyContent:'center',pointerEvents:'none'}}>
+          <div className="cq-dock" style={{ position:'absolute', bottom:'max(4dvh,env(safe-area-inset-bottom))', maxHeight:engaged?'64dvh':'55dvh', overflowY: 'auto', padding: '8px 0', width: 'min(92vw, 560px)', display: 'flex', flexDirection: 'column', alignItems: 'center', pointerEvents: 'auto', textAlign: 'center', gap: 11, transition: 'opacity 0.8s ease', opacity: uiVisible ? 1 : 0 }}>
+            {!engaged && <h1 className="cq-heading" aria-live="polite">{isSpeaking ? 'Speaking' : isProcessing ? 'Thinking…' : hearing ? 'Listening…' : speakerEnabled ? 'Voice session' : 'What are you curious about?'}</h1>}
+            {showVoiceEnablePrompt && <div style={{display:'flex',gap:12}}>
+              <button id="talk-start" type="button" className="cq-action" onClick={() => void toggleListening()}><Mic size={19}/>Tap to Talk</button>
+              <button type="button" className="cq-action cq-secondary" onClick={()=>typingRef.current?.focus()}><Keyboard size={19}/>Type</button>
+            </div>}
             {isStreaming && <button type="button" style={{color:pageTheme.promptText,padding:8}} onClick={() => {
               answerRequest.current?.abort();
               if (speakerEnabled) endVoice();
             }}>Stop waiting</button>}
             {speakerEnabled && <div style={{display:'flex',gap:16,color:pageTheme.promptText}}>
               {isSpeaking && <button type="button" onClick={toggleListening}>Interrupt</button>}
-              <button type="button" onClick={endVoice}>End voice</button>
+              <button type="button" className="cq-action cq-secondary" onClick={endVoice}>End voice</button>
             </div>}
-            {showVoiceEnablePrompt && !lastUserMessage && <small data-no-voice-enable="true" style={{color:pageTheme.promptText,fontSize:12}}>Voice sends after a pause. End voice to stop the mic.</small>}
+            {showVoiceEnablePrompt && !lastUserMessage && <small data-no-voice-enable="true" >Voice sends after a pause. End voice to stop the mic.</small>}
             {showVoiceEnablePrompt && !imageAttachment && <ScreenReview token={accessToken} onUse={description=>{
               setChatInput(previous => [previous, description].filter(Boolean).join('\n'));
               typingRef.current?.focus();
@@ -5987,7 +5948,7 @@ const DemoPage = () => {
               </button>
             </form>
 
-            {speakerEnabled && !conversationError && (
+            {speakerEnabled && !conversationError && (engaged || !hearing) && (
               <div style={{ color: 'rgba(251,191,36,0.92)', fontSize: '0.74rem', letterSpacing: 2, textTransform: 'uppercase', animation: 'pulse 1.6s ease-in-out infinite' }}>
                 {isSpeaking ? 'Speaking' : isProcessing ? 'Thinking…' : hearing ? 'Listening' : voiceStarted ? 'Voice on' : 'Starting microphone…'}
               </div>
@@ -6774,12 +6735,14 @@ const DemoPage = () => {
 };
 
 function App() {
+  const starter = useSearchParams()?.get('start') || '';
+  const conversation = <DemoPage key={starter} starter={starter}/>;
   return (
     <div className="App">
       <BrowserRouter>
         <Routes>
-          <Route path="/" element={<LandingPage />} />
-          <Route path="/app" element={<DemoPage />} />
+          <Route path="/" element={conversation} />
+          <Route path="/app" element={conversation} />
           <Route path="/auth/callback" element={<AuthCallbackPage />} />
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/journal" element={<JournalPage />} />
