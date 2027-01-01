@@ -189,7 +189,12 @@ export default function ParticleWaveHD({ isVoiceMode, audioLevel = 0, presentati
     const camera = new THREE.PerspectiveCamera(34, mount.clientWidth / mount.clientHeight, 0.1, 100);
     camera.position.set(0, 0, layout.cameraZ);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); // Made alpha true
+    let renderer;
+    try { renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); }
+    catch {
+      mount.style.background = 'radial-gradient(ellipse at center,#664ba866,transparent 60%)';
+      return () => { mount.style.background = ''; };
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(mount.clientWidth, mount.clientHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;

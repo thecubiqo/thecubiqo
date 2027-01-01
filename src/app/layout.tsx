@@ -1,10 +1,11 @@
 import type { Metadata } from 'next';
+import CubiqoUniverse from "../../frontend/src/components/CubiqoUniverse";
 import '../../frontend/src/index.css';
 import '../../frontend/src/App.css';
 
 export const metadata: Metadata = {
   title: 'CubiQo',
-  description: 'CubiQo QA platform shell'
+  description: 'Explore ideas with Cubiqo by voice or text.'
 };
 
 const cleanEnv = (...values: Array<string | undefined>) => {
@@ -38,7 +39,7 @@ export default function RootLayout({
     <html lang="en">
       <body>
         <script dangerouslySetInnerHTML={{ __html: publicEnvScript }} />
-        {children}
+        <CubiqoUniverse>{children}</CubiqoUniverse>
       </body>
     </html>
   );

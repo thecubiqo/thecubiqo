@@ -4,7 +4,11 @@ import { Canvas } from "@react-three/fiber";
 import { EffectComposer, Bloom, Noise, Vignette } from "@react-three/postprocessing";
 import { Suspense } from "react";
 import CubiQoVisual from "./components/CubiQoVisual";
-import ParticleWaveHD from "./components/ParticleWaveHD";
+import { Brand } from './components/CubiqoUniverse';
+import starters from './components/starters.json';
+import { Mic } from 'lucide-react';
+import ScreenReview from './components/ScreenReview';
+import { useSearchParams } from "next/navigation";
 import JobPipeline from "./components/JobPipeline";
 import DuoModeDashboard from "./components/DuoModeDashboard";
 import { Menu, Activity, X, Mail, Lock, Send, Plus, Volume2, Moon, Sun, Minus, User, LogOut, LayoutDashboard, BookOpen, Briefcase, Rocket, ShoppingBag, Package, Code2, ShieldCheck, Globe2, Camera, Fingerprint, Bot, Search, BrainCircuit, ChevronDown, CheckCircle2, ClipboardList, FileText, Clock3, RefreshCw, AlertTriangle, Monitor, MousePointerClick, Keyboard, Eye, Archive, Layers, SlidersHorizontal, Image as ImageIcon } from "lucide-react";
@@ -28,22 +32,6 @@ const SignalIcon = ({ size = 18 }) => (
     }}
   />
 );
-
-const LandingPage = () => {
-  const navigate = useNavigate();
-  return (
-    <div data-testid="landing-page" className="landing-page" onClick={() => navigate('/app')}>
-      <div className="landing-visual" aria-hidden="true">
-        <ParticleWaveHD isVoiceMode={false} presentation="landing" />
-      </div>
-      <div className="landing-lockup">
-        <h1 className="landing-title">CubiQo</h1>
-        <p className="landing-subtitle">One Mind. Many Dimensions.</p>
-      </div>
-      <p className="landing-entry">Tap anywhere to begin</p>
-    </div>
-  );
-};
 
 const VISITOR_MEMORY_KEY = 'cubiqo_visit_memory_v1';
 const MEMORY_EVENT_LIMIT = 10;
@@ -3715,7 +3703,7 @@ const AuthCallbackPage = () => {
   );
 };
 
-const DemoPage = () => {
+const DemoPage = ({ starter }) => {
   const navigate = useNavigate();
   const [speakerEnabled, setSpeakerEnabled] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -3829,7 +3817,15 @@ const DemoPage = () => {
   const [authError, setAuthError] = useState('');
   const [profileSyncError, setProfileSyncError] = useState('');
   const [uiVisible, setUiVisible] = useState(true);
-  const [chatInput, setChatInput] = useState('');
+  const [voiceStarted, setVoiceStarted] = useState(false);
+  const [hearing, setHearing] = useState(false);
+  const typingRef = useRef(null);
+  const voiceEpoch = useRef(0);
+  const answerRequest = useRef(null);
+  useEffect(() => () => answerRequest.current?.abort(), []);
+  const [chatInput, setChatInput] = useState(() => {
+    return starters.find(item => item.id === starter)?.question || '';
+  });
   const [imageAttachment, setImageAttachment] = useState(null);   // base64 for API
   const [imagePreview, setImagePreview] = useState(null);         // data URL for display
   const [imageGenResult, setImageGenResult] = useState(null);     // last generated image
@@ -4414,7 +4410,15 @@ const DemoPage = () => {
       }
     };
 
+    rec.onstart = () => {
+      if (!listeningActiveRef.current) { rec.abort(); return; }
+      setHearing(true);
+      setVoiceStarted(true);
+      startMicAnalysis();
+      playListeningCue().catch(() => {});
+    };
     rec.onresult = (e) => {
+      if (!listeningActiveRef.current || manualStopRef.current) return;
       let t = '';
       for (let i = 0; i < e.results.length; i++) t += e.results[i][0].transcript;
       transcriptRef.current = t;
@@ -4429,6 +4433,12 @@ const DemoPage = () => {
       }
     };
     rec.onerror = (e) => {
+      if (manualStopRef.current) return;
+      transcriptRef.current = '';
+      conversationActiveRef.current = false;
+      voiceReplyRequestedRef.current = false;
+      setVoiceStarted(false);
+      setHearing(false);
       console.warn('Speech error:', e.error);
       clearListeningSilenceTimer();
       listeningActiveRef.current = false;
@@ -4438,6 +4448,7 @@ const DemoPage = () => {
       setConversationError(e.error === 'not-allowed' ? 'Microphone permission denied. Use the text field instead.' : 'Voice input stopped. Use the text field or try again.');
     };
     rec.onend = () => {
+      setHearing(false);
       clearListeningSilenceTimer();
       const text = transcriptRef.current.trim();
       const wasManualStop = manualStopRef.current;
@@ -4449,12 +4460,13 @@ const DemoPage = () => {
       stopMicAnalysis();
       transcriptRef.current = '';
 
-      if (text) {
+      if (text && !wasManualStop) {
         // Keep speaker enabled — we're staying in the conversation. The AI
         // response handler will auto-restart recognition silently when it
         // finishes speaking. Do not setSpeakerEnabled(false) here.
         setIsProcessing(true);
         callBackendRef.current?.(text);
+      } else if (!conversationActiveRef.current && !wasManualStop) { return;
       } else if (wasManualStop) {
         // User explicitly tapped to stop — exit conversation mode.
         conversationActiveRef.current = false;
@@ -4474,7 +4486,12 @@ const DemoPage = () => {
         skipNextCueRef.current = true;
         listeningActiveRef.current = true;
         listeningStartedAtRef.current = Date.now();
-        try { recognitionRef.current?.start(); startMicAnalysis(); } catch {}
+        try { rec.start(); } catch {
+          conversationActiveRef.current = false;
+          listeningActiveRef.current = false;
+          setSpeakerEnabled(false);
+          setConversationError('Could not resume. Tap to retry or type.');
+        }
       } else {
         voiceReplyRequestedRef.current = false;
         setSpeakerEnabled(false);
@@ -4482,6 +4499,13 @@ const DemoPage = () => {
       }
     };
     recognitionRef.current = rec;
+    return () => {
+      voiceEpoch.current++;
+      listeningActiveRef.current = conversationActiveRef.current = false;
+      rec.onstart = rec.onend = rec.onerror = rec.onresult = null;
+      try { rec.abort(); } catch {}
+      recognitionRef.current = null;
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -4642,7 +4666,9 @@ const DemoPage = () => {
     // Reset any cue/prior playback before we attach new handlers
     try { audio.pause(); audio.currentTime = 0; } catch {}
 
+    const epoch = voiceEpoch.current;
     const playUrl = async (url) => new Promise((resolve) => {
+      if (epoch !== voiceEpoch.current) return resolve(false);
       audio.src = url;
       audio.volume = 1;
       audio.onplay = () => { setIsSpeaking(true); startAudioAnalysis(); };
@@ -4658,8 +4684,14 @@ const DemoPage = () => {
           skipNextCueRef.current = true;
           setTimeout(() => {
             if (!conversationActiveRef.current) return;
-            if (!speakerEnabled && !listeningActiveRef.current) {
-              toggleListeningRef.current?.();
+            if (epoch === voiceEpoch.current && !listeningActiveRef.current) {
+              listeningActiveRef.current = true;
+              voiceReplyRequestedRef.current = true;
+              listeningStartedAtRef.current = Date.now();
+              try { recognitionRef.current?.start(); } catch {
+                listeningActiveRef.current = conversationActiveRef.current = false;
+                setSpeakerEnabled(false);
+              }
             }
           }, 400);
         }
@@ -4711,16 +4743,21 @@ const DemoPage = () => {
 
     // Path 3 — browser SpeechSynthesis (always available, free, less premium)
     if (!played) {
-      console.log('[voice] falling back to browser SpeechSynthesis');
+      if (epoch !== voiceEpoch.current) return;
       try {
         const ok = await speakBrowserResponse(responseText);
         if (!ok) console.warn('[voice] browser SpeechSynthesis failed too');
+        if (epoch === voiceEpoch.current && conversationActiveRef.current) {
+          conversationActiveRef.current = false;
+          setSpeakerEnabled(false);
+          setVoiceStarted(false);
+        }
       } catch (err) {
         console.warn('[voice] browser TTS threw:', err?.message || err);
       }
     }
 
-    voiceReplyRequestedRef.current = false;
+    if (epoch === voiceEpoch.current) voiceReplyRequestedRef.current = false;
   };
 
   const startMicAnalysis = async () => {
@@ -4798,6 +4835,7 @@ const DemoPage = () => {
     stopAudioAnalysis();
     setSpeakingAudioLevel(0);
 
+    const epoch = voiceEpoch.current;
     let elevenLabsWorked = false;
     try {
       // Abort if ElevenLabs takes longer than 3.5 s — visual "I am listening." is enough
@@ -4815,6 +4853,7 @@ const DemoPage = () => {
       } finally {
         clearTimeout(timeout);
       }
+      if (epoch !== voiceEpoch.current || !listeningActiveRef.current) return;
       if (data?.audio_url) {
         await new Promise((resolve) => {
           audio.pause();
@@ -4840,7 +4879,7 @@ const DemoPage = () => {
     // Fallback: when ElevenLabs is over-quota / no-key / failed, use the
     // browser's built-in SpeechSynthesis so the user always hears the cue.
     // The browser voice is less premium but always available and free.
-    if (!elevenLabsWorked) {
+    if (!elevenLabsWorked && epoch === voiceEpoch.current && listeningActiveRef.current) {
       try { await speakBrowserListeningCue(); } catch {}
     }
   };
@@ -4915,8 +4954,27 @@ const DemoPage = () => {
     const initialToken = initialSessionData?.session?.access_token;
     let rgyClassifiedThisTurn = false;
 
-    const shouldUseAgenticFlow = Boolean(options.agentFirst) || /(repo|code|stack|route|routes|built|framework|implementation|self|yourself|what model|test|tests|regression|diagnostic|runtime|provider|supabase|vercel|nextjs|next\.js|react|agentic|what did you check|what can you inspect|job|jobs|career|resume|linkedin|indeed|dice|application|apply|interview|recruiter|startup|business|market|revenue|investor|investors|funding|brainstorm|validate|validation|customer|competitor|growth|ecomm|ecommerce|shopify|printify|printful|pod|fashion|brand|clothing|sales|marketing|gfx|gfxtools|routine|memory|daily|context|research|browser|extension|social|affiliate|campaign|shopping|food|taxi|calendar|email|smart-home|smart home|cq|messenger|wallet|crypto|payment|self-heal|self heal|reporting|coder|studio|camera|biometric|voice|microphone)/i.test(cleanInput);
+    // Preserve the existing decision if the Python function is unavailable.
+    let routingDecision;
+    const routing = new AbortController();
+    const deadline = setTimeout(() => routing.abort(), 1800);
+    try {
+      const res = await fetch('/api/cubiqo', {
+        method:'POST', credentials:'omit', signal:routing.signal,
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({message:cleanInput,agentFirst:Boolean(options.agentFirst)})
+      });
+      if (res.ok) {
+        const decision = await res.json();
+        if (decision.version === 1 && ['agent','conversation'].includes(decision.mode))
+          routingDecision = decision.mode === 'agent';
+      }
+    } catch { /* Existing chat remains usable during cold starts. */ }
+    finally { clearTimeout(deadline); }
+    const shouldUseAgenticFlow = Boolean(options.agentFirst) || (routingDecision ?? /(repo|code|stack|route|routes|built|framework|implementation|self|yourself|what model|test|tests|regression|diagnostic|runtime|provider|supabase|vercel|nextjs|next\.js|react|agentic|what did you check|what can you inspect|job|jobs|career|resume|linkedin|indeed|dice|application|apply|interview|recruiter|startup|business|market|revenue|investor|investors|funding|brainstorm|validate|validation|customer|competitor|growth|ecomm|ecommerce|shopify|printify|printful|pod|fashion|brand|clothing|sales|marketing|gfx|gfxtools|routine|memory|daily|context|research|browser|extension|social|affiliate|campaign|shopping|food|taxi|calendar|email|smart-home|smart home|cq|messenger|wallet|crypto|payment|self-heal|self heal|reporting|coder|studio|camera|biometric|voice|microphone)/i.test(cleanInput));
 
+    const request = new AbortController();
+    answerRequest.current = request;
     try {
       // RGY classification is independent of the answer path. It updates the
       // right panel immediately, while matching remains off until user intent
@@ -4959,6 +5017,7 @@ const DemoPage = () => {
         setAgentMode('working');
         setIsStreaming(true);
         const streamRes = await fetch('/api/agent/stream', {
+          signal: request.signal,
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -4996,9 +5055,15 @@ const DemoPage = () => {
                   if (parsed.type === 'text-delta') {
                     const chunk = parsed.delta ?? parsed.textDelta ?? '';
                     if (chunk) { responseText += chunk; setAiResponse(responseText); }
-                  } else if (parsed.type === 'tool-input-available' || parsed.type === 'tool-output-available') {
-                    const toolName = parsed.toolName || parsed.tool || 'tool';
-                    liveTrace.push({ tool: toolName, status: 'completed', summary: 'ran' });
+                  } else if (['tool-input-available','tool-output-available','tool-output-error','tool-input-error'].includes(parsed.type)) {
+                    const previous = parsed.toolCallId ? liveTrace.findIndex(item => item.id === parsed.toolCallId) : -1;
+                    const tool = parsed.toolName || parsed.tool || liveTrace[previous]?.tool || 'tool';
+                    const failed = parsed.type.endsWith('-error') || parsed.output?.error || parsed.output?.ok === false;
+                    const status = failed ? 'failed' : parsed.type === 'tool-input-available' ? 'requested' : 'received';
+                    const summary = failed ? 'Tool reported an error' : status === 'requested' ? 'Awaiting a result' : 'Tool returned a response';
+                    const item = { id: parsed.toolCallId, tool, status, summary };
+                    if (previous < 0) liveTrace.push(item);
+                    else liveTrace[previous] = item;
                     setAgentTrace([...liveTrace]);
                     setAgentTraceOpen(true);
                   }
@@ -5008,7 +5073,7 @@ const DemoPage = () => {
                 try {
                   const toolInfo = JSON.parse(t.slice(2));
                   const toolName = toolInfo?.toolName || toolInfo?.tool || 'tool';
-                  liveTrace.push({ tool: toolName, status: 'completed', summary: 'running…' });
+                  liveTrace.push({ tool: toolName, status: 'requested', summary: 'Request sent' });
                   setAgentTrace([...liveTrace]);
                   setAgentTraceOpen(true);
                 } catch {}
@@ -5018,6 +5083,7 @@ const DemoPage = () => {
         } else {
           // Fallback to JSON agent
           const agentRes = await fetch('/api/agent', {
+            signal: request.signal,
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...(initialToken ? { Authorization: `Bearer ${initialToken}` } : {}) },
             body: JSON.stringify({ message: cleanInput, history: memoryEventsToHistory(user?.id ? [...visitMemory, ...userMemory] : visitMemory) })
@@ -5039,12 +5105,12 @@ const DemoPage = () => {
         setAiResponse(responseText);
         const isConversationDelegated = false;
         const nextAgentTrace = liveTrace;
-        if (!liveTrace.length) setAgentTrace([]);
+        setAgentTrace(current => current.map(item => item.status === 'requested' ? { ...item, status:'unknown', summary:'No result reported' } : item));
         setAgentMode('read-only');
         if (streamRes.ok) setModelUsed('agent-stream-v1');
 
         // ── Speak the agentic response via unified voice helper ──
-        if ((speakerEnabled || voiceReplyRequestedRef.current) && responseText) {
+        if ((conversationActiveRef.current || voiceReplyRequestedRef.current) && responseText) {
           playLlmResponseAudio(responseText, {
             token: initialToken,
             color: activeColor
@@ -5115,7 +5181,7 @@ const DemoPage = () => {
         const capturedSignal = signalFromRgy({ ...data.rgy, color: normalizedColor }, data.keywords || {}, cleanInput);
         if (capturedSignal) await rememberSignal(capturedSignal);
       }
-      if ((speakerEnabled || voiceReplyRequestedRef.current) && enrichedResponseText) {
+      if ((conversationActiveRef.current || voiceReplyRequestedRef.current) && enrichedResponseText) {
         // /api/converse returns audio_url inline — use it first, fall through to
         // /api/tts then browser TTS via the unified helper.
         playLlmResponseAudio(enrichedResponseText, {
@@ -5130,6 +5196,12 @@ const DemoPage = () => {
         console.warn('Optional conversation memory failed:', memoryError.message);
       }
     } catch (err) {
+      if (request.signal.aborted) {
+        setAgentMode('idle');
+        setAgentTrace(current => current.map(item => item.status === 'requested' ? { ...item, status:'unknown', summary:'Stopped waiting' } : item));
+        setConversationError('Stopped waiting. Work already sent may continue.');
+        return;
+      }
       // Fallback: local keyword extraction
       const words = cleanInput.toLowerCase().split(/\s+/).filter(w => w.length > 2);
       const activityVerbs = new Set(['build', 'ship', 'code', 'draft', 'write', 'plan', 'book', 'schedule', 'train', 'review', 'call', 'send', 'buy', 'sell', 'trade', 'collaborate', 'run', 'fix', 'linkedin', 'yoga', 'wellness', 'career', 'vibe']);
@@ -5174,6 +5246,8 @@ const DemoPage = () => {
         rgy: { color: 'yellow', intent: 'degraded_connection' }
       });
     } finally {
+      if (answerRequest.current === request) answerRequest.current = null;
+      setIsStreaming(false);
       setIsProcessing(false);
     }
   };
@@ -5182,6 +5256,7 @@ const DemoPage = () => {
   const handleTextSubmit = async (e) => {
     e.preventDefault();
     const text = chatInput.trim();
+    if (speakerEnabled || isSpeaking) endVoice();
 
     // Image mode: if a photo is attached, send to image API first
     if (imageAttachment) {
@@ -5286,6 +5361,18 @@ const DemoPage = () => {
     }
   };
 
+  const endVoice = () => {
+    voiceEpoch.current++;
+    manualStopRef.current = true;
+    conversationActiveRef.current = listeningActiveRef.current = voiceReplyRequestedRef.current = false;
+    transcriptRef.current = '';
+    clearTimeout(listeningSilenceTimerRef.current);
+    try { recognitionRef.current?.abort(); } catch {}
+    audioRef.current?.pause();
+    window.speechSynthesis?.cancel();
+    stopMicAnalysis(); stopAudioAnalysis();
+    setSpeakerEnabled(false); setVoiceStarted(false); setHearing(false); setIsSpeaking(false);
+  };
   const toggleListening = async () => {
     // CRITICAL: do all audio + mic + recognition work synchronously inside this
     // user gesture. Mobile browsers (Chrome Android, iOS Safari) only honour
@@ -5311,6 +5398,7 @@ const DemoPage = () => {
     // because we're mid-conversation. This is the ChatGPT-voice barge-in
     // pattern — the user can cut the AI off whenever they want.
     if (isSpeaking) {
+      voiceEpoch.current++;
       try { audioRef.current?.pause(); } catch {}
       const synth = window.speechSynthesis;
       if (synth) try { synth.cancel(); } catch {}
@@ -5322,18 +5410,7 @@ const DemoPage = () => {
       return;
     }
 
-    if (speakerEnabled && !isSpeaking) {
-      // Second tap when idle-listening — user explicitly ending convo.
-      manualStopRef.current = true;
-      listeningActiveRef.current = false;
-      conversationActiveRef.current = false;
-      voiceReplyRequestedRef.current = false;
-      setConversationError('');
-      setSpeakerEnabled(false);
-      stopMicAnalysis();
-      recognitionRef.current?.stop?.();
-      return;
-    }
+    if (speakerEnabled && !isSpeaking) { endVoice(); return; }
 
     if (!recognitionRef.current) {
       setConversationError('Voice input unavailable in this browser. Use the text field instead.');
@@ -5353,15 +5430,10 @@ const DemoPage = () => {
     // mic permission grant attached to this tap.
     try {
       recognitionRef.current.start();
-    } catch (err) {
-      // start() throws if already running — safe to ignore
+    } catch {
+      endVoice();
+      setConversationError('Voice could not start. Tap to retry or type.');
     }
-    startMicAnalysis();
-
-    // STEP 2 (fire-and-forget): play the cue. The audio element was unlocked
-    // above, so when fetch resolves and we set .src + .play(), mobile honours
-    // it because the same element already passed the unlock gate.
-    playListeningCue().catch(() => {});
   };
   // Keep ref in sync so async callbacks (e.g. TTS onended) can trigger a new listen cycle
   toggleListeningRef.current = toggleListening;
@@ -5378,6 +5450,13 @@ const DemoPage = () => {
   const rgySelectorOrder = ['red', 'yellow', 'green'];
   const showVoiceEnablePrompt = !speakerEnabled && !isProcessing && !isSpeaking;
   const activeHeroScale = ((speakerEnabled || isProcessing || isSpeaking) ? 1.04 : 1) * (visualScale / 100);
+  const phase = isSpeaking ? 'speaking' : isProcessing ? 'thinking' : hearing ? 'listening' : speakerEnabled ? 'idle' : 'ready';
+  const engaged = Boolean(lastUserMessage || imageAttachment || aiResponse);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cubiqo:phase', {detail:{
+      phase, audio:speakingAudioLevel, scale:activeHeroScale, light:!isDark, engaged
+    }}));
+  }, [phase, speakingAudioLevel, activeHeroScale, isDark, engaged]);
   const pageTheme = isDark ? {
     background: '#08080f',
     text: '#f8fafc',
@@ -5472,7 +5551,8 @@ const DemoPage = () => {
     setUiVisible(true);
     const target = event.target;
     if (target.closest('button,input,textarea,select,a,form,[data-no-voice-enable="true"]')) return;
-    if (!isProcessing && !isSpeaking) toggleListening();
+    if (speakerEnabled && !isProcessing && !isSpeaking) endVoice();
+    else if (!speakerEnabled && !isProcessing && !isSpeaking) document.getElementById('talk-start')?.focus();
   };
 
   const addKeyword = (value = keywordDraft) => {
@@ -5545,6 +5625,9 @@ const DemoPage = () => {
   };
 
   const agentTraceTone = {
+    requested: { label: 'Requested', color: '#a5b4fc' },
+    received: { label: 'Returned', color: '#7dd3fc' },
+    unknown: { label: 'Unconfirmed', color: '#fbbf24' },
     completed: { label: 'Checked', color: '#34d399' },
     blocked: { label: 'Blocked', color: '#fbbf24' },
     failed: { label: 'Failed', color: '#fb7185' }
@@ -5569,7 +5652,7 @@ const DemoPage = () => {
       <div 
         data-testid="demo-page" 
         onClick={handleDemoPageClick}
-        style={{ width: '100%', height: '100vh', background: pageTheme.background, color: pageTheme.text, position: 'relative', overflow: 'hidden', cursor: uiVisible ? 'default' : 'pointer', fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif', transition: 'background 0.45s ease, color 0.45s ease' }}
+        style={{ width: '100%', height: '100dvh', background: 'transparent', color: pageTheme.text, position: 'relative', overflow: 'hidden', cursor: uiVisible ? 'default' : 'pointer', fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif', transition: 'background 0.45s ease, color 0.45s ease' }}
       >
 
         {/* Toggle buttons */}
@@ -5577,7 +5660,7 @@ const DemoPage = () => {
           { side: 'left', open: leftPanelOpen, toggle: () => setLeftPanelOpen(v => !v), Icon: Menu, offset: 28 },
           { side: 'right', open: rightPanelOpen, toggle: () => setRightPanelOpen(v => !v), Icon: Activity, offset: 42 }
         ].map(({ side, open, toggle, Icon, offset }) => (
-          <button key={side} onClick={toggle} style={{
+          <button key={side} aria-label={side === 'left' ? 'Menu' : 'Signals'} aria-expanded={open} onClick={toggle} style={{
             position: 'absolute', top: 28, [side]: offset, zIndex: 100,
             background: open ? pageTheme.toggleBgActive : pageTheme.toggleBg,
             border: `1px solid ${pageTheme.toggleBorder}`,
@@ -5592,61 +5675,27 @@ const DemoPage = () => {
           </button>
         ))}
 
-        {/* PERSISTENT BRAND LOCKUP (Top Left) */}
-        <div style={{ 
-          position: 'absolute', top: 18, left: 94, zIndex: 100,
-          pointerEvents: 'none', transition: 'all 0.8s cubic-bezier(0.16, 1, 0.3, 1)',
-          opacity: uiVisible ? 1 : 0,
-          transform: uiVisible ? 'translateX(0)' : 'translateX(-20px)'
-        }}>
-          <img
-            src="/assets/cubiqo-brand-lockup-transparent.png"
-            alt="CubiQo - Home to General Intelligence"
-            style={{
-              display: 'block',
-              width: 'clamp(230px, 23vw, 390px)',
-              height: 'auto',
-              objectFit: 'contain'
-            }}
-          />
-        </div>
-
-        {/* Hero — centered with 25% margins each side */}
-        <div style={{
-          position: 'absolute', top: 0, bottom: 0,
-          left: '25%', right: '25%',
-          display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
-          cursor: 'pointer', zIndex: 0
-        }}>
-          <div style={{ width: '100%', height: '100%', position: 'relative', transition: 'transform 0.6s ease', transform: `scale(${activeHeroScale})` }}>
-            
-            {/* SINGLE HERO VISUAL: Clean morphing system using provided prototype */}
-            <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 1, filter: pageTheme.canvasFilter, transition: 'filter 0.45s ease' }}>
-              <ParticleWaveHD isVoiceMode={speakerEnabled || isProcessing || isSpeaking} audioLevel={speakingAudioLevel} />
-            </div>
-          </div>
-
-          <div style={{ position: 'absolute', bottom: '8%', width: 'min(92vw, 560px)', display: 'flex', flexDirection: 'column', alignItems: 'center', pointerEvents: 'auto', textAlign: 'center', gap: 14, transition: 'opacity 0.8s ease', opacity: uiVisible ? 1 : 0 }}>
-            {showVoiceEnablePrompt && (
-              <div style={{
-                display: 'flex', alignItems: 'center', gap: 12,
-                color: pageTheme.promptText, letterSpacing: 1.6,
-                textTransform: 'uppercase', fontSize: '0.72rem', fontWeight: 500,
-                textShadow: '0 0 22px rgba(255,255,255,0.12)'
-              }}>
-                <div aria-hidden="true" style={{
-                  width: 52, height: 52, borderRadius: '50%',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  background: pageTheme.promptBubble,
-                  border: `1px solid ${pageTheme.toggleBorder}`,
-                  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.18), 0 18px 42px rgba(0,0,0,0.18)',
-                  backdropFilter: 'blur(24px) saturate(1.25)', WebkitBackdropFilter: 'blur(24px) saturate(1.25)'
-                }}>
-                  <Volume2 size={22} strokeWidth={1.45} color={pageTheme.promptIcon} />
-                </div>
-                <span>Tap to enable</span>
-              </div>
-            )}
+        <Brand home/>
+        <div style={{position:'absolute',inset:0,display:'flex',justifyContent:'center',pointerEvents:'none'}}>
+          <div className="cq-dock" style={{ position:'absolute', bottom:'max(4dvh,env(safe-area-inset-bottom))', maxHeight:engaged?'64dvh':'55dvh', overflowY: 'auto', padding: '8px 0', width: 'min(92vw, 560px)', display: 'flex', flexDirection: 'column', alignItems: 'center', pointerEvents: 'auto', textAlign: 'center', gap: 11, transition: 'opacity 0.8s ease', opacity: uiVisible ? 1 : 0 }}>
+            {!engaged && <h1 className="cq-heading" aria-live="polite">{isSpeaking ? 'Speaking' : isProcessing ? 'Thinking…' : hearing ? 'Listening…' : speakerEnabled ? 'Voice session' : 'What are you curious about?'}</h1>}
+            {showVoiceEnablePrompt && <div style={{display:'flex',gap:12}}>
+              <button id="talk-start" type="button" className="cq-action" onClick={() => void toggleListening()}><Mic size={19}/>Tap to Talk</button>
+              <button type="button" className="cq-action cq-secondary" onClick={()=>typingRef.current?.focus()}><Keyboard size={19}/>Type</button>
+            </div>}
+            {isStreaming && <button type="button" style={{color:pageTheme.promptText,padding:8}} onClick={() => {
+              answerRequest.current?.abort();
+              if (speakerEnabled) endVoice();
+            }}>Stop waiting</button>}
+            {speakerEnabled && <div style={{display:'flex',gap:16,color:pageTheme.promptText}}>
+              {isSpeaking && <button type="button" onClick={toggleListening}>Interrupt</button>}
+              <button type="button" className="cq-action cq-secondary" onClick={endVoice}>End voice</button>
+            </div>}
+            {showVoiceEnablePrompt && !lastUserMessage && <small data-no-voice-enable="true" >Voice sends after a pause. End voice to stop the mic.</small>}
+            {showVoiceEnablePrompt && !imageAttachment && <ScreenReview token={accessToken} onUse={description=>{
+              setChatInput(previous => [previous, description].filter(Boolean).join('\n'));
+              typingRef.current?.focus();
+            }}/>}
 
             {(lastUserMessage || aiResponse || isProcessing || isStreaming) && (
               <div style={{
@@ -5768,9 +5817,9 @@ const DemoPage = () => {
                       >
                         <span className="inline-flex items-center gap-2">
                           <BrainCircuit size={14} />
-                          What I checked
+                          Agent activity
                           <Badge variant="outline" className="border-white/10 text-white/45">
-                            {agentMode === 'working' ? 'Working' : 'Read-only V1'}
+                            {agentMode === 'working' ? 'Working' : 'Activity'}
                           </Badge>
                         </span>
                         <ChevronDown size={14} />
@@ -5779,7 +5828,7 @@ const DemoPage = () => {
                     <CollapsibleContent>
                       <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
                         {agentTrace.length ? agentTrace.map((item, index) => {
-                          const tone = agentTraceTone[item.status] || agentTraceTone.completed;
+                          const tone = agentTraceTone[item.status] || agentTraceTone.unknown;
                           return (
                             <div key={`${item.tool}-${index}`} style={{
                               display: 'grid',
@@ -5792,7 +5841,7 @@ const DemoPage = () => {
                               padding: '8px 10px',
                               color: pageTheme.responseText
                             }}>
-                              <CheckCircle2 size={14} color={tone.color} />
+                              {item.status === 'completed' ? <CheckCircle2 size={14} color={tone.color} /> : <span style={{color:tone.color}}>•</span>}
                               <div style={{ minWidth: 0 }}>
                                 <div style={{ color: pageTheme.responseText, fontSize: '0.72rem', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.tool}</div>
                                 <div style={{ color: pageTheme.responseMuted, fontSize: '0.68rem', marginTop: 2 }}>{item.summary}</div>
@@ -5804,7 +5853,7 @@ const DemoPage = () => {
                           );
                         }) : (
                           <div style={{ color: pageTheme.responseMuted, fontSize: '0.72rem', lineHeight: 1.45 }}>
-                            CubiQo used the agentic read-only path. No repo tool was required for this answer.
+                            {isStreaming ? 'Waiting for a response…' : 'No tool results reported.'}
                           </div>
                         )}
                       </div>
@@ -5873,6 +5922,7 @@ const DemoPage = () => {
                 {imageLoading ? <RefreshCw size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <Camera size={14} />}
               </button>
               <input
+                ref={typingRef} aria-label="Type to Cubiqo"
                 value={chatInput}
                 onChange={e => setChatInput(e.target.value)}
                 disabled={isProcessing || imageLoading}
@@ -5898,9 +5948,9 @@ const DemoPage = () => {
               </button>
             </form>
 
-            {speakerEnabled && !conversationError && (
+            {speakerEnabled && !conversationError && (engaged || !hearing) && (
               <div style={{ color: 'rgba(251,191,36,0.92)', fontSize: '0.74rem', letterSpacing: 2, textTransform: 'uppercase', animation: 'pulse 1.6s ease-in-out infinite' }}>
-                I am listening.
+                {isSpeaking ? 'Speaking' : isProcessing ? 'Thinking…' : hearing ? 'Listening' : voiceStarted ? 'Voice on' : 'Starting microphone…'}
               </div>
             )}
 
@@ -6685,12 +6735,14 @@ const DemoPage = () => {
 };
 
 function App() {
+  const starter = useSearchParams()?.get('start') || '';
+  const conversation = <DemoPage key={starter} starter={starter}/>;
   return (
     <div className="App">
       <BrowserRouter>
         <Routes>
-          <Route path="/" element={<LandingPage />} />
-          <Route path="/app" element={<DemoPage />} />
+          <Route path="/" element={conversation} />
+          <Route path="/app" element={conversation} />
           <Route path="/auth/callback" element={<AuthCallbackPage />} />
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/journal" element={<JournalPage />} />
